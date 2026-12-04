@@ -1,13 +1,13 @@
 // Layer 1, page side. Runs in every page (isolated world) after it loads.
 // It only READS the page: it collects the text of inline <script> tags and the
 // addresses of external script files, then hands them to the background worker.
-// New <script> tags added in the first minute are sent too (miners often
+// New <script> tags added in the first five minutes are sent too (miners often
 // inject themselves late).
 (() => {
   const MAX_INLINE_PER_SCRIPT = 200000;
   const MAX_INLINE_TOTAL = 400000;
-  const MAX_URLS = 60;
-  const WATCH_MS = 60000;
+  const MAX_URLS = 200;
+  const WATCH_MS = 300000; // the five-minute analysis window
 
   function isCodeType(type) {
     const t = (type || '').trim().toLowerCase();
@@ -54,7 +54,7 @@
   const seen = new WeakSet();
   send(collect(document.querySelectorAll('script'), seen), 'initial');
 
-  // Watch for scripts added later, for a short time only (keeps it light).
+  // Watch for scripts added later, for the analysis window only (keeps it light).
   const pending = [];
   let timer = null;
   const observer = new MutationObserver((mutations) => {

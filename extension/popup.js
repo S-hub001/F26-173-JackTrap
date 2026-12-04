@@ -122,7 +122,19 @@ function layerStatic(state) {
     kv("Inline scripts read", l1.inlineScanned || 0),
     kv("Script files read", read + " of " + (l1.externalTotal || 0)),
     pending > 0
-      ? h("p", { class: "muted" }, pending + " script file" + (pending === 1 ? "" : "s") + " not read yet, because the CPU is calm. Press “Scan this page now” to read them.")
+      ? h("p", { class: "muted" }, pending + " script file" + (pending === 1 ? "" : "s") + " still waiting to be read. Press “Scan this page now” to read them now.")
+      : null,
+    // closer look: how much code analysis was needed, and what it found about obfuscation
+    kv("Closer look (code analysis)", (l1.tier1Scripts || 0) + " script" + ((l1.tier1Scripts || 0) === 1 ? "" : "s") + (l1.tier1Ms ? ", " + Math.round(l1.tier1Ms) + " ms" : "")),
+    l1.obfuscation && l1.obfuscation.scripts > 0
+      ? kv("Obfuscated code", l1.obfuscation.level + " (" + (l1.obfuscation.flags || []).slice(0, 3).join(", ") + ")")
+      : null,
+    (l1.wasmModules || []).length ? kv("WebAssembly files read", (l1.wasmModules || []).length) : null,
+    l1.tier1Deferred > 0
+      ? h("p", { class: "muted" }, l1.tier1Deferred + " script" + (l1.tier1Deferred === 1 ? "" : "s") + " need a closer look but the time limit was reached. “Scan this page now” does them.")
+      : null,
+    l1.externalTruncated > 0
+      ? h("p", { class: "muted" }, l1.externalTruncated + " very large file" + (l1.externalTruncated === 1 ? " was" : "s were") + " only partly read.")
       : null
   );
 
@@ -144,7 +156,7 @@ function layerStatic(state) {
     ));
   }
   body.append(h("p", { class: "muted", style: "margin-top:8px" },
-    "Matching words is a hint, not proof. Obfuscated code can hide them."));
+    "A match is a hint, not proof. Hidden words are decoded where that can be done by reading; code that is encrypted until it runs is flagged as obfuscated instead."));
   return { id: "static", title, status, chip, summary, body };
 }
 
