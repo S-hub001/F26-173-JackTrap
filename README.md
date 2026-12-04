@@ -129,3 +129,20 @@ extension zip and attaches it to a GitHub Release.
 
 The VirusTotal key is entered on the settings page and stored in the browser.
 Never put it in code or commit it.
+
+## Layer 1 static analysis (FYP-1)
+
+Layer 1 reads page scripts without running them, in three tiers so it stays light:
+
+| Tier | Runs on | What it does | Files |
+|---|---|---|---|
+| 0 | every byte of every script | keyword scan, obfuscation indicators, string-assembly triggers | `layer1.js`, `static_analysis.js` |
+| 1 | scripts that look obfuscated or use mining-related APIs (always), every script when CPU is busy or on a manual scan | AST via `acorn.js`: resolves split/encoded strings, decodes `eval`/`Function`/Blob payloads 1-2 layers deep, semantic rules (worker pool sized to CPU cores, WASM + Worker + remote socket, Stratum messages, wallet addresses, pool hosts) | `static_analysis.js` |
+| 2 | `.wasm` files (downloaded or embedded as base64) | opcode counts (xor/rotate/shift), memory size, algorithm names | `wasm_inspect.js` |
+
+Limits, stated plainly: code that is encrypted until run time (e.g. RC4 string arrays) is flagged as
+obfuscated, not decoded, because decoding it would mean executing it. Hash-heavy WASM from honest libraries
+(argon2, blake2) looks like a mining loop, so a WASM hash-pattern alone earns only "possible".
+
+Tests: `npx jest`. Old-vs-new evaluation: `node tests/eval_static.js <dir-of-benign-js> ...`
+(inert samples are built in memory by `tests/samples.js`, nothing is written to disk; for real-obfuscator variants run `npm i --no-save javascript-obfuscator` first).
