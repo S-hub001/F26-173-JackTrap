@@ -56,10 +56,10 @@ describe('matching rules', () => {
     expect(scan(undefined).level).toBe('clean');
     expect(summarize(scanSources([{ label: 'x', kind: 'inline' }], SIGNATURES)).level).toBe('clean');
   });
-  test('a huge script does not crash and only the first 400000 characters are read', () => {
+  test('a huge script does not crash, and padding can no longer hide a word at the end', () => {
     const big = 'a'.repeat(1000000) + ' coinhive';
     expect(() => scan(big)).not.toThrow();
-    expect(scan(big).level).toBe('clean');
+    expect(scan(big).level).toBe('strong');
   });
   test('snippet has no control characters and stays short', () => {
     const map = scanSources(inline('x\n\n\u0007coinhive ' + 'y'.repeat(500)), SIGNATURES);

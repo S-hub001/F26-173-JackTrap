@@ -81,13 +81,13 @@ test('strong words in inline code raise the score and write a log entry', async 
   expect(log.some((e) => e.type === 'static_scan')).toBe(true);
 });
 
-test('script files are NOT downloaded while the CPU is calm', async () => {
+test('script files are read from cache even while the CPU is calm (a quiet miner cannot hide)', async () => {
   const fetchImpl = jest.fn(async () => ({ ok: false }));
   const b = await loadBackground({ fetchImpl });
   vm.runInContext('systemUsage.cpuPercent = 5', b.ctx);
   await b.send({ type: 'LAYER1_PAGE_DATA', inline: [], urls: ['https://cdn.test/app.js'] }, tab);
-  expect(fetchImpl).not.toHaveBeenCalled();
-  expect((await getState(b)).layer1.externalQueue).toEqual(['https://cdn.test/app.js']);
+  expect(fetchImpl).toHaveBeenCalledTimes(1);
+  expect(fetchImpl.mock.calls[0][1].cache).toBe('force-cache');
 });
 
 test('script files ARE downloaded and scanned when the CPU is busy', async () => {
@@ -142,4 +142,67 @@ test('a word switched off in settings is not matched', async () => {
   const b = await loadBackground({ settings: { disabledKeywords: ['coinhive'] } });
   await b.send({ type: 'LAYER1_PAGE_DATA', inline: ['coinhive'], urls: [] }, tab);
   expect((await getState(b)).layer1.level).toBe('clean');
+});
+
+// ---------- static analysis (Layer 1, closer look) ----------
+const streamOf = (bytes) => ({ ok: true, body: { getReader: () => { let done = false; return { read: async () => (done ? { done: true } : ((done = true), { done: false, value: bytes })) }; } } });
+
+test('a word hidden by string splitting is found with the CPU calm (old scanner missed it)', async () => {
+  const b = await loadBackground();
+  vm.runInContext('systemUsage.cpuPercent = 2', b.ctx);
+  await b.send({ type: 'LAYER1_PAGE_DATA', inline: ['var a = "coin" + "hive"; var m = new window[a].Anonymous("k");'], urls: [] }, tab);
+  const l1 = (await getState(b)).layer1;
+  expect(l1.level).toBe('strong');
+  expect(l1.hits.map((h) => h.keyword).join(' ')).toMatch(/hidden word: coinhive/);
+  expect(l1.features.concealedSigs).toBeGreaterThan(0);
+});
+
+test('a downloaded script file is analyzed with the same rules (hidden word inside an external file)', async () => {
+  const body = new TextEncoder().encode('eval(atob("' + Buffer.from('var m = "coin" + "hive";').toString('base64') + '"));');
+  const fetchImpl = jest.fn(async () => streamOf(body));
+  const b = await loadBackground({ fetchImpl });
+  vm.runInContext('systemUsage.cpuPercent = 4', b.ctx);
+  await b.send({ type: 'LAYER1_PAGE_DATA', inline: [], urls: ['https://cdn.test/hidden.js'] }, tab);
+  const l1 = (await getState(b)).layer1;
+  expect(l1.hits.map((h) => h.keyword).join(' ')).toMatch(/hidden word: coinhive/);
+  expect(l1.obfuscation.scripts).toBeGreaterThan(0);
+});
+
+test('scripts from an iframe are labelled with their frame', async () => {
+  const b = await loadBackground();
+  await b.send({ type: 'LAYER1_PAGE_DATA', inline: ['miner.start();'], urls: [] }, { tab: { id: 1 }, frameId: 3, url: 'https://ads.example/frame.html' });
+  const l1 = (await getState(b)).layer1;
+  expect(l1.hits[0].where[0].label).toMatch(/^iframe ads\.example inline script/);
+});
+
+test('a .wasm file the page downloads is read and its instructions counted', async () => {
+  const { makeWasm, MIX } = require('./wasm_builder.js');
+  const wasm = makeWasm({ body: MIX, repeat: 100, memPages: 40 });
+  const fetchImpl = jest.fn(async () => streamOf(wasm));
+  const b = await loadBackground({ fetchImpl });
+  await b.send({ type: 'LAYER1_PAGE_DATA', inline: [], urls: [] }, tab);
+  b.handlers.webRequest({ tabId: 1, url: 'https://cdn.test/m.wasm', type: 'xmlhttprequest' });
+  await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  const l1 = (await getState(b)).layer1;
+  expect(l1.wasmModules.length).toBe(1);
+  expect(l1.wasmModules[0].level).toBe('hash-kernel');
+  expect(l1.hits.map((h) => h.keyword)).toContain('WebAssembly that looks like a hash/mining loop');
+});
+
+test('the closer-look time budget is tracked per page and reported', async () => {
+  const b = await loadBackground();
+  await b.send({ type: 'LAYER1_PAGE_DATA', inline: ['eval("1");'], urls: [] }, tab);
+  const l1 = (await getState(b)).layer1;
+  expect(l1.tier1Scripts).toBe(1);
+  expect(typeof l1.tier1Ms).toBe('number');
+});
+
+test('manifest registers the page scanner for every frame', () => {
+  const m = JSON.parse(read('manifest.json'));
+  const cs = m.content_scripts.find((c) => c.js.includes('layer1_scan.js'));
+  expect(cs.all_frames).toBe(true);
+});
+
+test('the page watcher covers the five-minute analysis window', () => {
+  expect(read('layer1_scan.js')).toMatch(/WATCH_MS = 300000/);
 });

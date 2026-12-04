@@ -59,7 +59,7 @@ test('lists the five layers and opens the flagged one', async () => {
   expect(staticLayer.dataset.status).toBe('alert');
   expect(staticLayer.querySelector('.layer-toggle').getAttribute('aria-expanded')).toBe('true');
   expect(staticLayer.textContent).toContain('coinhive');
-  expect(staticLayer.textContent).toContain('2 script files not read yet');
+  expect(staticLayer.textContent).toContain('2 script files still waiting');
 });
 
 test('weak words are marked as not counted alone when the page is clean', async () => {
