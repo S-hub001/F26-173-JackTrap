@@ -8,8 +8,10 @@
 // helper app talking to the OS.
 
 /* global SIGNATURES, SETTINGS_KEY, loadSettings, activeSignatures, scanSources, mergeHitMaps,
-   summarize, emptyLayer1, isFetchableUrl, isThirdParty, LAYER1_LIMITS */
-importScripts("signatures.js", "layer1.js", "settings.js");
+   summarize, emptyLayer1, isFetchableUrl, isThirdParty, LAYER1_LIMITS, analyzeSources, absorbAnalysis,
+   wasmToFindings, findingsToHitMap */
+// Layer 1 order matters: parser and WASM reader first, then the analyzer, then the scanner that uses them.
+importScripts("signatures.js", "acorn.js", "wasm_inspect.js", "static_analysis.js", "layer1.js", "settings.js");
 
 const SUSPICIOUS_PORTS = new Set([
   3333, 3357, 4444, 4028, 5555, 5730, 7777, 8080, 8118, 8888,
@@ -181,6 +183,8 @@ chrome.webRequest.onCompleted.addListener(
       port = u.port || (u.protocol === "https:" ? 443 : 80);
     } catch (e) { return; }
 
+    if (/\.wasm(?:$|[?#])/i.test(details.url)) inspectWasmUrl(details.tabId, details.url).catch(() => {});
+
     if (!state.requestsByHost[host]) {
       state.requestsByHost[host] = { count: 0, ips: [], ports: [], types: [] };
     }
@@ -254,6 +258,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   // Layer 1: scripts sent by layer1_scan.js after the page loads
   if (msg.type === "LAYER1_PAGE_DATA" && sender.tab) {
+    if (sender.frameId > 0) {
+      let fh = "";
+      try { fh = new URL(sender.url || "").hostname; } catch (e) {}
+      msg.frameLabel = "iframe " + fh;
+    }
     handleLayer1Data(sender.tab.id, msg, false).then(() => sendResponse({ ok: true }));
     return true; // async
   }
@@ -514,6 +523,8 @@ async function ensureTabIdentity(state, tabId) {
 
 // Downloads at most maxBytes of a script file. Cookies are not sent, and the
 // browser cache is preferred (the page already downloaded this file).
+// Returns { text, truncated } or null. A file bigger than the cap is REPORTED
+// as truncated (a feature the later layers can see) instead of silently cut.
 async function fetchTextCapped(url, maxBytes, timeoutMs) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -524,14 +535,16 @@ async function fetchTextCapped(url, maxBytes, timeoutMs) {
     const decoder = new TextDecoder("utf-8", { fatal: false });
     let received = 0;
     let text = "";
-    while (received < maxBytes) {
+    let truncated = false;
+    for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       received += value.length;
       text += decoder.decode(value, { stream: true });
+      if (received >= maxBytes) { truncated = true; break; }
     }
     ctrl.abort(); // stop downloading the rest
-    return text;
+    return { text, truncated };
   } catch (e) {
     return null;
   } finally {
@@ -539,34 +552,92 @@ async function fetchTextCapped(url, maxBytes, timeoutMs) {
   }
 }
 
-async function runDeepScan(state, signatures) {
+// Same, for binary files (.wasm). Returns Uint8Array or null (null when over the cap).
+async function fetchBytesCapped(url, maxBytes, timeoutMs) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, credentials: "omit", cache: "force-cache" });
+    if (!res.ok || !res.body) return null;
+    const reader = res.body.getReader();
+    const chunks = [];
+    let received = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      received += value.length;
+      if (received > maxBytes) { ctrl.abort(); return null; }
+      chunks.push(value);
+    }
+    const out = new Uint8Array(received);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return out;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Reads the external script files of a tab. Third-party files go first (that is
+// where miners usually come from). Runs until the queue is empty or the per-page
+// limit is reached. `deep` = analyze every file closely, not only suspicious ones.
+async function runDeepScan(state, signatures, deep, manual) {
   const l1 = state.layer1;
   const pageHost = state.hostname || "";
-  const room = LAYER1_LIMITS.maxExternalPerPage - (l1.externalDone + l1.externalFailed);
-  if (room <= 0 || !l1.externalQueue.length) return;
+  for (;;) {
+    const room = LAYER1_LIMITS.maxExternalPerPage - (l1.externalDone + l1.externalFailed);
+    if (room <= 0 || !l1.externalQueue.length) return;
 
-  // Third-party scripts first: that is where miners usually come from.
-  const batch = l1.externalQueue
-    .slice()
-    .sort((a, b) => Number(isThirdParty(b, pageHost)) - Number(isThirdParty(a, pageHost)))
-    .slice(0, Math.min(LAYER1_LIMITS.maxExternalFiles, room));
-  l1.externalQueue = l1.externalQueue.filter((u) => !batch.includes(u));
+    const batch = l1.externalQueue
+      .slice()
+      .sort((a, b) => Number(isThirdParty(b, pageHost)) - Number(isThirdParty(a, pageHost)))
+      .slice(0, Math.min(LAYER1_LIMITS.maxExternalFiles, room));
+    l1.externalQueue = l1.externalQueue.filter((u) => !batch.includes(u));
 
-  for (let i = 0; i < batch.length; i += 4) {
-    const chunk = batch.slice(i, i + 4);
-    const texts = await Promise.all(
-      chunk.map((u) => fetchTextCapped(u, LAYER1_LIMITS.maxExternalBytes, LAYER1_LIMITS.fetchTimeoutMs))
-    );
-    const sources = [];
-    texts.forEach((text, j) => {
-      if (text == null) l1.externalFailed++;
-      else {
-        l1.externalDone++;
-        sources.push({ label: chunk[j], kind: "external", text });
-      }
-    });
-    mergeHitMaps(l1.hitMap, scanSources(sources, signatures));
+    for (let i = 0; i < batch.length; i += 4) {
+      const chunk = batch.slice(i, i + 4);
+      const results = await Promise.all(
+        chunk.map((u) => fetchTextCapped(u, LAYER1_LIMITS.maxExternalBytes, LAYER1_LIMITS.fetchTimeoutMs))
+      );
+      const sources = [];
+      results.forEach((res, j) => {
+        if (res == null) l1.externalFailed++;
+        else {
+          l1.externalDone++;
+          if (res.truncated) { l1.externalTruncated++; l1.features.tooLarge = (l1.features.tooLarge || 0) + 1; }
+          sources.push({ label: chunk[j], kind: "external", text: res.text });
+        }
+      });
+      const out = analyzeSources(sources, signatures, {
+        pageHost, deep, manual, budgetMs: Math.max(0, LAYER1_LIMITS.tier1BudgetMs - l1.tier1Ms)
+      });
+      absorbAnalysis(l1, out);
+    }
   }
+}
+
+// Tier 2: a .wasm file the page downloaded. Read it and look at the instructions.
+async function inspectWasmUrl(tabId, url) {
+  const settings = await loadSettings();
+  if (!settings.layer1Enabled || !settings.fetchExternal) return;
+  const state = getState(tabId);
+  const l1 = state.layer1;
+  if (!l1 || l1.disabled || l1.wasmSeen[url] || Object.keys(l1.wasmSeen).length >= 5) return;
+  l1.wasmSeen[url] = 1;
+  const bytes = await fetchBytesCapped(url, 4 * 1024 * 1024, 8000);
+  if (!bytes) return;
+  const res = wasmToFindings(bytes, url);
+  if (!res.wasm) return;
+  l1.features.wasmModules++;
+  l1.features.wasmKernelScoreMax = Math.max(l1.features.wasmKernelScoreMax || 0, res.wasm.kernelScore);
+  if (res.wasm.minerNames && res.wasm.minerNames.length) l1.features.wasmMinerName++;
+  l1.wasmModules.push({ label: url, size: res.wasm.size, level: res.wasm.level, kernelScore: res.wasm.kernelScore,
+    reasons: res.wasm.reasons.slice(0, 4), minerNames: res.wasm.minerNames });
+  for (const f of res.findings) l1.findings.push(f);
+  mergeHitMaps(l1.hitMap, res.map);
+  finishLayer1(tabId, state);
 }
 
 function finishLayer1(tabId, state) {
@@ -604,11 +675,12 @@ async function handleLayer1Data(tabId, msg, manual) {
   if (!state.layer1 || state.layer1.disabled) state.layer1 = emptyLayer1();
   const l1 = state.layer1;
   const signatures = activeSignatures(SIGNATURES, settings);
+  const frame = msg.frameLabel ? msg.frameLabel + " " : "";
 
   const sources = [];
   (msg.inline || []).forEach((text) => {
     l1.inlineScanned++;
-    sources.push({ label: `inline script ${l1.inlineScanned}`, kind: "inline", text });
+    sources.push({ label: `${frame}inline script ${l1.inlineScanned}`, kind: "inline", text });
   });
   (msg.urls || []).forEach((url) => {
     sources.push({ label: url, kind: "url", text: url }); // file names count too
@@ -617,14 +689,21 @@ async function handleLayer1Data(tabId, msg, manual) {
       l1.externalQueue.push(url);
     }
   });
-  mergeHitMaps(l1.hitMap, scanSources(sources, signatures));
-  l1.scannedAt = Date.now();
 
+  // The CPU only decides how DEEP ordinary-looking scripts are examined.
+  // Scripts that look obfuscated or touch miner APIs are always examined closely
+  // (see shouldEscalate in static_analysis.js), so staying under a CPU threshold
+  // cannot hide a miner from the static layer.
   const cpu = systemUsage.cpuPercent;
   const busy = settings.deepScanCpu === 0 || (cpu != null && cpu >= settings.deepScanCpu);
-  if (settings.fetchExternal && (manual || busy)) {
-    await runDeepScan(state, signatures);
-  }
+  const deep = manual || busy;
+  const out = analyzeSources(sources, signatures, {
+    pageHost: state.hostname || "", deep, manual, budgetMs: Math.max(0, LAYER1_LIMITS.tier1BudgetMs - l1.tier1Ms)
+  });
+  absorbAnalysis(l1, out);
+  l1.scannedAt = Date.now();
+
+  if (settings.fetchExternal) await runDeepScan(state, signatures, deep, manual);
   finishLayer1(tabId, state);
   return l1;
 }
@@ -633,10 +712,41 @@ async function handleLayer1Data(tabId, msg, manual) {
 // including external files, whatever the CPU is doing.
 async function scanTabNow(tabId) {
   try {
-    const data = await chrome.tabs.sendMessage(tabId, { type: "LAYER1_COLLECT" });
+    let frames = null;
+    // Ask every frame (ads and widgets often live in iframes), not only the top page.
+    try {
+      const res = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: () => {
+          const inline = [];
+          const urls = [];
+          let budget = 400000;
+          for (const node of document.querySelectorAll("script")) {
+            const t = (node.type || "").trim().toLowerCase();
+            if (t && t !== "module" && !/javascript|ecmascript/.test(t)) continue;
+            if (node.src) { if (urls.length < 200) urls.push(node.src); }
+            else if (node.textContent && budget > 0) {
+              const text = node.textContent.slice(0, Math.min(200000, budget));
+              budget -= text.length;
+              inline.push(text);
+            }
+          }
+          return { inline, urls, top: window === window.top, host: location.hostname };
+        }
+      });
+      frames = res.map((r) => r.result).filter(Boolean);
+    } catch (e) { frames = null; }
+    if (!frames || !frames.length) {
+      const data = await chrome.tabs.sendMessage(tabId, { type: "LAYER1_COLLECT" });
+      frames = [Object.assign({ top: true }, data)];
+    }
     const state = getState(tabId);
     state.layer1 = emptyLayer1();
-    await handleLayer1Data(tabId, { inline: data.inline, urls: data.urls }, true);
+    for (const fr of frames) {
+      await handleLayer1Data(tabId, {
+        inline: fr.inline, urls: fr.urls, frameLabel: fr.top ? "" : "iframe " + (fr.host || "")
+      }, true);
+    }
     return { ok: true, layer1: state.layer1 };
   } catch (e) {
     return { ok: false, error: "no_content_script" };
@@ -651,7 +761,7 @@ async function maybeDeepScanActiveTab(settings, cpu) {
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const state = tab && tabStates.get(tab.id);
   if (!state || !state.layer1 || !state.layer1.externalQueue.length) return;
-  await runDeepScan(state, activeSignatures(SIGNATURES, settings));
+  await runDeepScan(state, activeSignatures(SIGNATURES, settings), true, false);
   finishLayer1(tab.id, state);
 }
 
