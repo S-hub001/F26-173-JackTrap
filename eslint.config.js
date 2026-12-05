@@ -25,7 +25,7 @@ const browserish = {
 };
 
 module.exports = [
-  { ignores: ['node_modules/**'] },
+  { ignores: ['node_modules/**', 'extension/acorn.js'] }, // acorn.js is a third-party library (MIT), not our code
   js.configs.recommended,
   {
     files: ['extension/**/*.js'],
@@ -41,5 +41,16 @@ module.exports = [
     files: ['tests/**/*.js', 'test-pages/**/*.js', 'eslint.config.js'],
     languageOptions: { ecmaVersion: 2023, sourceType: 'commonjs', globals: Object.assign({}, browserish, { require: 'readonly', process: 'readonly', __dirname: 'readonly', Buffer: 'readonly', global: 'readonly' }) },
     rules: { 'no-unused-vars': ['warn', { args: 'none', caughtErrors: 'none' }], 'no-empty': ['error', { allowEmptyCatch: true }], 'no-useless-escape': 'warn', 'no-redeclare': 'off' }
+  },
+  // Layer 1 static analysis (v2): runs in the browser AND in Node tests, so it may use require/module.
+  {
+    files: ['extension/static_analysis.js', 'extension/wasm_inspect.js', 'extension/layer1_static.js'],
+    languageOptions: { globals: { require: 'readonly', acorn: 'readonly' } },
+    rules: { 'no-global-assign': 'off', 'no-unused-vars': 'off', 'no-control-regex': 'off' }
+  },
+  // Jest-style tests from static analysis v2 (describe / test / expect).
+  {
+    files: ['tests/static_analysis.test.js', 'tests/wasm_inspect.test.js'],
+    languageOptions: { globals: { describe: 'readonly', test: 'readonly', it: 'readonly', expect: 'readonly', beforeAll: 'readonly', beforeEach: 'readonly', afterAll: 'readonly', afterEach: 'readonly', jest: 'readonly' } }
   }
 ];
