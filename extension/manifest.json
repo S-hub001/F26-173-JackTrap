@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "JackTrap",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "minimum_chrome_version": "111",
-  "description": "Layered cryptojacking detection: system CPU, static scan, dynamic behavior, network artifacts and VirusTotal lookups.",
+  "description": "Layered cryptojacking detection: system CPU, static scan, per-tab dynamic behavior, network analysis and threat intelligence, with a live dashboard.",
   "permissions": [
     "webRequest",
     "tabs",
@@ -43,7 +43,7 @@
         "<all_urls>"
       ],
       "js": [
-        "page-hook.js"
+        "layer2_3_page_hook.js"
       ],
       "run_at": "document_start",
       "world": "MAIN"
@@ -62,7 +62,7 @@
         "<all_urls>"
       ],
       "js": [
-        "layer1_scan.js"
+        "layer1_page_scan.js"
       ],
       "run_at": "document_idle",
       "all_frames": true,

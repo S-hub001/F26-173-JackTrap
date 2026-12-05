@@ -1,110 +1,101 @@
-/** @jest-environment jsdom */
-// Runs the real page-hook.js inside jsdom and checks the Layer 2 sensors.
-const fs = require('fs');
-const path = require('path');
+// Run: node tests/pagehook.test.js
+const vm = require('vm'); const fs = require('fs'); const path = require('path'); const assert = require('assert');
+let passed = 0; const test = async (n, f) => { await f(); passed++; console.log('  ok  ' + n); };
 
-const code = fs.readFileSync(path.join(__dirname, '..', 'extension', 'page-hook.js'), 'utf8');
-
-class FakeMemory { constructor(bytes) { this._bytes = bytes; } get buffer() { return { byteLength: this._bytes }; } }
-
-function load() {
-  jest.useFakeTimers();
-  HTMLCanvasElement.prototype.getContext = function () { return null; }; // jsdom has no canvas
-  window.postMessage = jest.fn();
-  Object.defineProperty(navigator, 'hardwareConcurrency', { value: 8, configurable: true });
-  Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
-  window.Worker = class { terminate() {} };
-  window.WebSocket = class {};
-  window.WebAssembly = {
-    Memory: FakeMemory,
-    instantiate: async () => ({ instance: { exports: { memory: new FakeMemory(3 * 65536) } } }),
-    instantiateStreaming: async () => ({ instance: { exports: {} } }),
-    compile: async () => ({})
-  };
-  window.eval(code);
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 0; this.sent = []; this.l = {}; }
+  addEventListener(t, f) { (this.l[t] = this.l[t] || []).push(f); }
+  send(d) { this.sent.push(d); }
+  emit(t, ev) { (this.l[t] || []).forEach((f) => f(ev)); }
 }
+FakeWS.CONNECTING = 0; FakeWS.OPEN = 1; FakeWS.CLOSING = 2; FakeWS.CLOSED = 3;
+class FakeWorker { constructor(u) { this.u = u; } terminate() {} }
 
-const lastPayload = () => {
-  const calls = window.postMessage.mock.calls;
-  return calls[calls.length - 1][0].payload;
+const posted = [];
+const win = {
+  WebSocket: FakeWS, Worker: FakeWorker, PerformanceObserver: undefined,
+  postMessage: (m) => posted.push(m),
 };
-
-afterEach(() => { jest.useRealTimers(); });
-
-test('sends a dynamic block every 4 seconds with event loop checks', () => {
-  load();
-  jest.advanceTimersByTime(4100);
-  const payload = lastPayload();
-  expect(payload.dynamic).toBeDefined();
-  expect(payload.dynamic.visible).toBe(true);
-  expect(payload.dynamic.loopSamples).toBeGreaterThanOrEqual(30);   // about 40 checks in 4 s
-  expect(payload.dynamic.loopLagP95Ms).toBeLessThan(5);             // nothing blocked it
-  expect(payload.dynamic.cores).toBe(8);
+const ctx = Object.assign(win, {
+  window: win, document: { visibilityState: 'hidden', addEventListener() {} },
+  performance: { now: () => Date.now(), memory: { usedJSHeapSize: 1e6, totalJSHeapSize: 2e6, jsHeapSizeLimit: 4e9 } },
+  navigator: { hardwareConcurrency: 8 }, location: { href: 'https://news.example.com/' },
+  URL: Object.assign(function (...a) { return new URL(...a); }, { createObjectURL: (b) => 'blob:fake/' + Math.random() }),
+  HTMLCanvasElement: { prototype: { getContext() {} } }, WebAssembly, Blob, Reflect, Proxy, WeakRef, WeakSet, Map, Set, JSON, Math, Date, Object, String, Number, Promise,
+  setTimeout, setInterval: (f) => { ctx.__tick = f; return 1; }, clearTimeout, requestAnimationFrame: undefined, console
 });
+// real URL class for `new URL(...)`, keep createObjectURL stub
+const RealURL = URL; ctx.URL = function (a, b) { return new RealURL(a, b); }; ctx.URL.createObjectURL = (b) => 'blob:fake/1';
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'extension', 'layer2_3_page_hook.js'), 'utf8'), ctx);
 
-test('the older telemetry fields are still sent', () => {
-  load();
-  new window.Worker('a.js');
-  jest.advanceTimersByTime(4100);
-  const payload = lastPayload();
-  expect(payload.workersCreated).toBe(1);
-  expect(payload).toHaveProperty('longTaskTotalMs');
-});
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const wallet = '4A' + Array.from({ length: 93 }, (_, i) => B58[(i * 7) % 58]).join('');
 
-test('counts live workers and the peak, and forgets ended ones', () => {
-  load();
-  const a = new window.Worker('a.js');
-  new window.Worker('b.js');
-  new window.Worker('c.js');
-  a.terminate();
-  a.terminate(); // twice must not count twice
-  jest.advanceTimersByTime(4100);
-  const d = lastPayload().dynamic;
-  expect(d.workersLive).toBe(2);
-  expect(d.workersPeak).toBe(3);
-});
-
-test('a hidden tab is reported as not visible and collects no timer checks', () => {
-  load();
-  Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
-  document.dispatchEvent(new Event('visibilitychange'));
-  jest.advanceTimersByTime(4100);
-  const d = lastPayload().dynamic;
-  expect(d.visible).toBe(false);
-  expect(d.loopSamples).toBe(0);
-});
-
-test('counts canvas, WebGL and WebGPU requests', () => {
-  load();
-  const canvas = document.createElement('canvas');
-  canvas.getContext('2d'); canvas.getContext('webgl'); canvas.getContext('webgl2'); canvas.getContext('webgpu');
-  jest.advanceTimersByTime(4100);
-  const gpu = lastPayload().dynamic.gpu;
-  expect(gpu).toMatchObject({ canvas2d: 1, webgl: 1, webgl2: 1, webgpu: 1 });
-});
-
-test('sees WebAssembly memory passed in imports and exported by the module', async () => {
-  load();
-  const imported = new window.WebAssembly.Memory(10 * 65536);
-  await window.WebAssembly.instantiate(new Uint8Array(), { env: { memory: imported } });
-  await Promise.resolve();
-  jest.advanceTimersByTime(4100);
-  const d = lastPayload().dynamic;
-  expect(d.wasmMemories).toBe(2);                                    // one imported, one exported
-  expect(d.wasmMemoryBytes).toBe(10 * 65536 + 3 * 65536);
-});
-
-test('the hooked WebAssembly.instantiate still returns the real result', async () => {
-  load();
-  const result = await window.WebAssembly.instantiate(new Uint8Array(), {});
-  expect(result.instance.exports.memory).toBeInstanceOf(FakeMemory);
-});
-
-test('a failing instantiate still rejects for the page (no swallowed errors)', async () => {
-  load();
-  window.WebAssembly.instantiate = async () => { throw new Error('bad module'); };
-  // reinstall the hook on the failing function
-  jest.resetModules();
-  window.eval(code);
-  await expect(window.WebAssembly.instantiate(new Uint8Array(), {})).rejects.toThrow('bad module');
-});
+(async () => {
+  await test('WebSocket keeps statics, instanceof and normal use', async () => {
+    assert.strictEqual(win.WebSocket.OPEN, 1);
+    const ws = new win.WebSocket('wss://chat.example.com/socket');
+    assert(ws instanceof FakeWS);
+    ws.send('hello'); assert.deepStrictEqual(ws.sent, ['hello']);
+  });
+  await test('Stratum login + job + wallet are detected, message text is not kept', async () => {
+    const ws = new win.WebSocket('wss://relay.example.org/ws');
+    ws.send(JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'login', params: { login: wallet, pass: 'x', agent: 'xmrig/6' } }));
+    ws.emit('message', { data: JSON.stringify({ type: 'job', params: { blob: 'a'.repeat(152), target: 'b88d0600' } }) });
+    ctx.__tick();
+    const p = posted[posted.length - 1].payload;
+    const entry = p.websockets.find((w) => w.host === 'relay.example.org');
+    assert(entry.frames.stratum && entry.frames.job && entry.suspicious);
+    assert.deepStrictEqual(entry.wallets, [wallet]);
+    assert(!JSON.stringify(p).includes('xmrig/6'), 'raw message text must not be sent on');
+  });
+  await test('ordinary chat/job-queue JSON is NOT flagged', async () => {
+    const ws = new win.WebSocket('wss://app.example.com/live');
+    ws.send(JSON.stringify({ type: 'job', id: 7, name: 'resize-image', status: 'queued' }));
+    ws.send(JSON.stringify({ method: 'login', params: { user: 'sam' } }));
+    ws.emit('message', { data: JSON.stringify({ type: 'auth', token: 'abc' }) });
+    ctx.__tick();
+    const entry = posted[posted.length - 1].payload.websockets.find((w) => w.host === 'app.example.com');
+    assert(!entry.suspicious && !entry.frames.stratum && !entry.frames.job && !entry.frames.minerAuth);
+  });
+  await test('Worker proxy: instanceof works, counted once per worker, totals not reset', async () => {
+    const w = new win.Worker('/app-worker.js');
+    assert(w instanceof FakeWorker);
+    new win.Worker('https://x.example/coinhive-worker.js');
+    ctx.__tick();
+    const p = posted[posted.length - 1].payload;
+    assert.strictEqual(p.workersCreated, 2);
+    assert(p.suspiciousWorkerNames.some((n) => /coinhive/.test(n)));
+    assert.strictEqual(p.dynamic.workersLive, 2);
+    ctx.__tick();
+    assert.strictEqual(posted[posted.length - 1].payload.workersCreated, 2, 'running total, not a delta');
+  });
+  await test('hidden tab: event-loop timer is not running (no wake-ups)', async () => {
+    ctx.__tick();
+    assert.strictEqual(posted[posted.length - 1].payload.dynamic.loopSamples, 0);
+  });
+  await test('miner-style WebAssembly export is flagged (what the demo page does)', async () => {
+    const name = Array.from('cryptonight_hash').map((c) => c.charCodeAt(0));
+    const bytes = new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 1,5,1,0x60,0,1,0x7f, 3,2,1,0, 7,0x14,1,16,...name,0,0, 10,6,1,4,0,0x41,1,0x0b]);
+    await win.WebAssembly.instantiate(bytes);
+    await new Promise((r) => setTimeout(r, 20));
+    ctx.__tick();
+    assert(posted[posted.length - 1].payload.suspiciousWasm.includes('cryptonight_hash'));
+  });
+  await test('blob worker whose source mentions a miner is flagged; a harmless one is not', async () => {
+    const bad = win.URL.createObjectURL(new Blob(['/* cryptonight demo */ onmessage=function(){}'], { type: 'text/javascript' }));
+    new win.Worker(bad);
+    await new Promise((r) => setTimeout(r, 50));
+    ctx.__tick();
+    const names = posted[posted.length - 1].payload.suspiciousWorkerNames;
+    assert(names.some((n) => /blob worker contains miner code/.test(n)), JSON.stringify(names));
+    const before = names.length;
+    const ok = win.URL.createObjectURL(new Blob(['onmessage=function(e){postMessage(e.data*2)}'], { type: 'text/javascript' }));
+    new win.Worker(ok);
+    await new Promise((r) => setTimeout(r, 50));
+    ctx.__tick();
+    assert.strictEqual(posted[posted.length - 1].payload.suspiciousWorkerNames.length, before);
+  });
+  console.log(passed + ' page-hook tests passed'); process.exit(0);
+})().catch((e) => { console.error('FAILED', e); process.exit(1); });

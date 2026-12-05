@@ -1,5 +1,5 @@
-const SIGNATURES = require('../extension/signatures.js');
-const L1 = require('../extension/layer1.js');
+const SIGNATURES = require('../extension/layer1_signatures.js');
+const L1 = require('../extension/layer1_static.js');
 const SA = require('../extension/static_analysis.js');
 const { makeWasm, ADD } = require('./wasm_builder.js');
 

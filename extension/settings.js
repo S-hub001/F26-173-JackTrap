@@ -8,8 +8,10 @@ const DEFAULT_SETTINGS = {
   fetchExternal: true,     // read external script files, not just inline code
   deepScanCpu: 30,         // ...but only when system CPU is at least this %
   sampleMinutes: 5,        // how often the background checks system CPU
-  layer2Precise: false,    // Layer 2: measure the active tab's process with the debugger
+  layer2Precise: false,    // Layer 2: let JackTrap measure the active tab by itself when the CPU is busy
+  autoIntel: true,         // Layer 4: look up flagged hosts on VirusTotal by themselves (needs an API key)
   disabledKeywords: [],
+  trustedHosts: [],        // sites the user trusts: not scored, not alerted
   customSignatures: []
 };
 
@@ -19,9 +21,11 @@ function normalizeSettings(raw) {
   s.layer1Enabled = s.layer1Enabled !== false;
   s.fetchExternal = s.fetchExternal !== false;
   s.layer2Precise = s.layer2Precise === true;
+  s.autoIntel = s.autoIntel !== false;
   s.sampleMinutes = SAMPLE_MINUTE_CHOICES.includes(Number(s.sampleMinutes)) ? Number(s.sampleMinutes) : DEFAULT_SETTINGS.sampleMinutes;
   s.deepScanCpu = DEEP_CPU_CHOICES.includes(Number(s.deepScanCpu)) ? Number(s.deepScanCpu) : DEFAULT_SETTINGS.deepScanCpu;
   s.disabledKeywords = Array.isArray(s.disabledKeywords) ? s.disabledKeywords.filter((k) => typeof k === 'string').slice(0, 100) : [];
+  s.trustedHosts = Array.isArray(s.trustedHosts) ? [...new Set(s.trustedHosts.filter((h) => typeof h === 'string' && /^[a-z0-9.-]{3,100}$/i.test(h)).map((h) => h.toLowerCase()))].slice(0, 50) : [];
   s.customSignatures = Array.isArray(s.customSignatures) ? s.customSignatures.slice(0, 30) : [];
   return s;
 }

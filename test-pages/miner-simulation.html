@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JackTrap · Miner simulation (safe)</title>
+<style>
+  :root { color-scheme: light dark; --paper:#F2F5F4; --card:#fff; --line:#D9E1DF; --ink:#16262B; --muted:#586C70; --brand:#0D3B47; --accent:#0E7C86; --accent-bg:#DDEFF1; --alert:#B3262F; --alert-bg:#FBE3E5; }
+  @media (prefers-color-scheme: dark) { :root { --paper:#0F1B1E; --card:#16272B; --line:#294045; --ink:#E6EFEE; --muted:#9DB2B4; --brand:#0A2A33; --accent:#4FB6C2; --accent-bg:#183C42; --alert:#FF7A82; --alert-bg:#3D1A1E; } }
+  * { box-sizing:border-box; } body { margin:0; font:14px/1.5 system-ui,"Segoe UI",sans-serif; background:var(--paper); color:var(--ink); }
+  header { background:var(--brand); color:#F2F5F4; padding:14px 28px; } header h1 { margin:0; font-size:18px; } header p { margin:2px 0 0; font-size:12px; opacity:.8; }
+  main { max-width:900px; margin:0 auto; padding:20px 20px 60px; display:grid; gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 18px; }
+  .safe { background:var(--accent-bg); border-color:var(--accent); }
+  h2 { margin:0 0 4px; font-size:15px; } p { margin:0 0 8px; color:var(--muted); font-size:13px; }
+  .item { display:grid; grid-template-columns:1fr auto; gap:12px; align-items:center; padding:10px 0; border-top:1px solid var(--line); }
+  .item:first-of-type { border-top:0; } .item b { display:block; font-size:13.5px; } .item span { color:var(--muted); font-size:12.5px; }
+  .expect { font-size:12px; color:var(--accent); font-weight:600; }
+  button { font:inherit; font-weight:600; padding:7px 13px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; white-space:nowrap; } button:hover { border-color:var(--accent); }
+  button.primary { background:var(--brand); color:#F2F5F4; border-color:var(--brand); }
+  #log { font:12px/1.5 ui-monospace,Consolas,monospace; background:var(--paper); border:1px solid var(--line); border-radius:8px; padding:10px; min-height:90px; max-height:200px; overflow:auto; white-space:pre-wrap; }
+</style>
+</head>
+<body>
+<header><h1>JackTrap · Miner simulation (safe)</h1><p>Imitates what a hidden browser miner looks like, so JackTrap's Layers 1, 3 and 4 have something to catch. No mining happens.</p></header>
+<main>
+  <div class="card safe">
+    <h2>Why this is safe</h2>
+    <p>Nothing here runs a mining algorithm. The pool is a fake server on your own computer that only answers with Stratum-looking text. The “known pool” and “coinhive” buttons make ordinary requests with no-cors and never run what comes back. The wallet is a recognisable fake (<code>4A</code> + <code>FAKE</code> repeated).</p>
+    <p><b>Before you start:</b> run <code>npm run demo</code> in the project folder (it serves this page and the fake pool), open <code>http://localhost:8000/miner-simulation.html</code>, then open the JackTrap dashboard in another tab.</p>
+    <button class="primary" id="all">Run everything</button>
+  </div>
+
+  <div class="card">
+    <div class="item"><div><b>1 · Page scripts contain miner words (Layer 1)</b><span>The code below mentions coinhive, cryptonight, stratum+tcp and a wallet inside a function that is never called. Press “Scan this page now” in the popup.</span></div><span class="expect">Static scan: Strong</span></div>
+    <div class="item"><div><b>2 · Fake Stratum pool over WebSocket (Layer 3)</b><span>Sends a Stratum login with a fake wallet to ws://localhost:8892 and receives a mining job.</span></div><button id="b2">Run</button></div>
+    <div class="item"><div><b>3 · Contact a known mining pool domain (Layer 3 + 4)</b><span>One plain request to pool.supportxmr.com (blocklist hit).</span></div><button id="b3">Run</button></div>
+    <div class="item"><div><b>4 · Ask for a miner script from coinhive.com (Layer 3)</b><span>A no-cors request for /lib/coinhive.min.js. The answer is never executed.</span></div><button id="b4">Run</button></div>
+    <div class="item"><div><b>5 · Blob worker containing miner code (Layer 2)</b><span>Starts a worker whose source mentions cryptonight (the worker does nothing).</span></div><button id="b5">Run</button></div>
+    <div class="item"><div><b>6 · WebAssembly with a miner-style export (Layer 2)</b><span>A tiny module exporting a function named cryptonight_hash.</span></div><button id="b6">Run</button></div>
+  </div>
+
+  <div class="card"><h2>What this page did</h2><div id="log">Nothing yet.</div></div>
+</main>
+
+<script>
+const log = (t) => { const el = document.getElementById('log'); el.textContent = (el.textContent === 'Nothing yet.' ? '' : el.textContent + '\n') + new Date().toLocaleTimeString() + '  ' + t; el.scrollTop = el.scrollHeight; };
+const FAKE_WALLET = '4A' + 'FAKE'.repeat(23) + 'F'; // 95 characters, clearly fake
+
+// Never called. It exists only so the page's JavaScript contains the words a static scanner looks for.
+function neverCalled() {
+  var lib = 'coinhive';
+  var algo = 'cryptonight';
+  var pool = 'stratum+tcp://pool.example.test:3333';
+  var start = 'miner.start(';
+  var wallet = '4AFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEF';
+  return [lib, algo, pool, start, wallet];
+}
+
+function b2() {
+  try {
+    const ws = new WebSocket('ws://localhost:8892');
+    ws.onopen = () => { log('connected to the fake pool; sending a Stratum login'); ws.send(JSON.stringify({ id: 1, jsonrpc: '2.0', method: 'login', params: { login: FAKE_WALLET, pass: 'x', agent: 'demo-miner/1.0' } })); };
+    ws.onmessage = (e) => log('pool says: ' + String(e.data).slice(0, 60) + '…');
+    ws.onerror = () => log('could not reach ws://localhost:8892 (is "npm run demo" running?)');
+  } catch (e) { log('WebSocket failed: ' + e); }
+}
+function b3() { fetch('https://pool.supportxmr.com/', { mode: 'no-cors' }).then(() => log('request to pool.supportxmr.com sent'), () => log('request to pool.supportxmr.com attempted (blocked or offline: still seen by JackTrap)')); }
+function b4() { fetch('https://coinhive.com/lib/coinhive.min.js', { mode: 'no-cors' }).then(() => log('request for coinhive.min.js sent (never executed)'), () => log('request for coinhive.min.js attempted (still seen by JackTrap)')); }
+function b5() { const src = '/* cryptonight demo: this worker does nothing */ onmessage = function(){};'; const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))); setTimeout(() => w.terminate(), 5000); log('started a blob worker that mentions cryptonight'); }
+function b6() {
+  // (module (func (export "cryptonight_hash") (result i32) i32.const 1))
+  const name = Array.from('cryptonight_hash').map((c) => c.charCodeAt(0));
+  const bytes = new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 1,5,1,0x60,0,1,0x7f, 3,2,1,0, 7,0x14,1,16,...name,0,0, 10,6,1,4,0,0x41,1,0x0b]);
+  WebAssembly.instantiate(bytes).then((r) => log('WebAssembly exports: ' + Object.keys(r.instance.exports).join(', '))).catch((e) => log('WebAssembly failed: ' + e));
+}
+for (const [id, fn] of Object.entries({ b2, b3, b4, b5, b6 })) document.getElementById(id).addEventListener('click', fn);
+document.getElementById('all').addEventListener('click', () => { b2(); b3(); b4(); b5(); b6(); log('ran everything; open the JackTrap popup or dashboard'); });
+</script>
+</body>
+</html>

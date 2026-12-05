@@ -62,9 +62,15 @@ function explain(state) {
     const names = (l1.hits || []).filter((x) => x.weight >= 4).slice(0, 3).map((x) => x.keyword).join(", ");
     return "The static scan found miner signatures in the page scripts: " + names + ".";
   }
-  if (sus.length) return "This page connects to " + sus[0].host + ":" + sus[0].port + ", which looks like a mining pool.";
-  if ((t.suspiciousWorkerNames || []).length) return "A background worker has a mining-style name.";
+  const l3 = state.layer3 || { findings: [] };
+  const strongNet = l3.findings.find((f) => f.severity === "strong");
+  if (strongNet) return "Network: " + strongNet.detail + ".";
+  if (sus.length) return "Network: " + sus[0].reason + ".";
+  if ((t.suspiciousWorkerNames || []).length) return "A background worker looks like a miner: " + t.suspiciousWorkerNames[0] + ".";
+  if ((t.suspiciousWasm || []).length) return "A WebAssembly module exports a miner-style function (" + t.suspiciousWasm[0] + ").";
   if ((t.websockets || []).some((w) => w.suspicious)) return "A WebSocket goes to a mining-style address.";
+  const possNet = l3.findings.find((f) => f.severity === "possible");
+  if (possNet) return "Network: " + possNet.detail + ".";
   const l2 = state.layer2 || {};
   if (l2.level === "heavy" && (l2.reasons || []).length) {
     return "Layer 2 sees heavy activity. " + l2.reasons.slice(0, 2).join(". ") + ".";
@@ -91,9 +97,9 @@ function layerCpu() {
   const body = h("div", null,
     kv("CPU now", cpu == null ? "…" : cpu + "%"),
     kv("Memory used", fmtGB(latest.memUsed) + " / " + fmtGB(latest.memTotal)),
-    h("p", { class: "muted" }, "Chrome can’t show CPU for a single tab, so this is a machine-wide hint. High CPU alone is not a verdict: video and games use a lot too.")
+    h("p", { class: "muted" }, "This is the whole machine (every tab and every app). The numbers for THIS tab are in Layer 2. High CPU alone is not a verdict: video and games use a lot too.")
   );
-  return { id: "cpu", title: "Layer 0 · System CPU", status, chip, summary, body };
+  return { id: "cpu", title: "Layer 0 · System CPU (whole machine)", status, chip, summary, body };
 }
 
 function layerStatic(state) {
@@ -164,6 +170,12 @@ function fmtMB(n) {
   return n ? (n / (1024 * 1024)).toFixed(1) + " MB" : "0 MB";
 }
 
+function agoText(ts) {
+  if (!ts) return "just now";
+  const sec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  return sec < 5 ? "just now" : sec < 90 ? sec + " s ago" : Math.round(sec / 60) + " min ago";
+}
+
 function section(title) {
   return h("p", { class: "sub-title" }, title);
 }
@@ -175,7 +187,7 @@ function layerDynamic(state) {
   const page = l2.page;
   const proc = l2.process;
   const cores = l2.cores || (page && page.cores) || 0;
-  const susW = (t.suspiciousWorkerNames || []).length;
+  const susW = (t.suspiciousWorkerNames || []).length + (t.suspiciousWasm || []).length;
   const susWs = (t.websockets || []).filter((w) => w.suspicious).length;
   const wasm = t.wasmInstantiations || 0;
   const workers = t.workersCreated || 0;
@@ -206,13 +218,13 @@ function layerDynamic(state) {
       proc.privateMemory != null ? kv("Private memory", fmtMB(proc.privateMemory)) : null,
       proc.nodes != null ? kv("Page elements (DOM nodes)", proc.nodes) : null,
       proc.workers != null ? kv("Workers alive (Chrome’s count)", proc.workers) : null,
-      h("p", { class: "muted" }, "Measured over " + (proc.seconds != null ? proc.seconds + " seconds" : "one reading") + " using " + (proc.source === "chrome.processes" ? "chrome.processes" : "the debugger") + "." +
+      h("p", { class: "muted" }, "Measured " + agoText(proc.measuredAt) + " over " + (proc.seconds != null ? proc.seconds + " seconds" : "one reading") + " using " + (proc.source === "chrome.processes" ? "chrome.processes" : "the debugger") + ", for this tab only." +
         (proc.missing && proc.missing.length ? " This Chrome did not report: " + proc.missing.join(", ") + "." : "")),
       proc.cpuPct != null && proc.cpuPct > 100 ? h("p", { class: "muted" }, "Over 100% is normal: it means more than one core is busy. Other tabs of the same site can share this process.") : null
     ];
     body.append(...rows.filter(Boolean));
   } else {
-    body.append(h("p", { class: "muted" }, "Not measured yet. Press “Measure this tab” (about 8 seconds). It needs the precise-measurement option in settings."));
+    body.append(h("p", { class: "muted" }, "Not measured yet. Press “Measure this tab” (about 8 seconds). Chrome shows a “debugging this browser” bar on this tab while it runs."));
   }
 
   // 2) seen from inside the page
@@ -239,6 +251,7 @@ function layerDynamic(state) {
     kv("Workers created", workers),
     kv("Suspicious workers", susW),
     kv("Suspicious WebSockets", susWs),
+    kv("Miner-style WebAssembly exports", (t.suspiciousWasm || []).length),
     kv("Main thread blocked (total)", longMs + " ms")
   );
 
@@ -252,43 +265,98 @@ function layerDynamic(state) {
   return { id: "behavior", title: "Layer 2 · Dynamic behavior", status, chip, summary, body };
 }
 
-function layerNetwork(state) {
-  const hosts = Object.entries((state && state.requestsByHost) || {});
-  const sus = (state && state.suspiciousConnections) || [];
-  let status = "ok", chip = "Clear";
-  if (!state || !hosts.length) { status = "idle"; chip = "No data"; }
-  else if (sus.length) { status = "alert"; chip = "Flagged"; }
-  const body = h("div", null);
-  for (const c of sus) {
-    body.append(h("div", { class: "hostrow flagrow" }, h("span", null, c.host + ":" + c.port), h("span", null, c.reason)));
-  }
-  hosts.sort((a, b) => b[1].count - a[1].count).slice(0, 8).forEach(([host, rec]) => {
-    body.append(h("div", { class: "hostrow" }, h("span", null, host), h("span", null, rec.count + " req")));
-  });
-  if (!hosts.length) body.append(h("p", { class: "muted" }, "No requests captured yet."));
-  return { id: "network", title: "Network", status, chip,
-    summary: hosts.length + " hosts · " + sus.length + " flagged", body };
+const SEV_CLASS = { strong: "alert", possible: "watch", weak: "idle" };
+const SEV_WORD = { strong: "Strong", possible: "Possible", weak: "Weak" };
+const NET_GROUPS = [
+  { title: "Mining pools and miner services", kinds: ["pool_domain", "miner_service"], none: "No known pool or miner service contacted." },
+  { title: "Stratum and miner traffic", kinds: ["stratum_url", "stratum_traffic", "miner_traffic"], none: "No Stratum address or miner messages seen." },
+  { title: "Wallet addresses", kinds: ["wallet"], none: "No wallet address found in scripts, links or WebSocket messages." },
+  { title: "Suspicious hosts, ports and files", kinds: ["keyword_host", "mining_port", "ws_raw_ip", "miner_resource", "weak_port"], none: "Nothing odd in host names, ports or file names." }
+];
+
+function findingRow(f) {
+  return h("div", { class: "hit" + (f.severity === "weak" ? " dim" : "") },
+    h("div", { class: "hit-head" },
+      h("span", { class: "chip " + (SEV_CLASS[f.severity] || "idle") }, SEV_WORD[f.severity] || f.severity),
+      h("span", { class: "kw" }, KIND_LABEL[f.kind] || f.kind),
+      f.count > 1 ? h("span", { class: "muted" }, "×" + f.count) : null),
+    h("div", { class: "hit-where" }, f.detail));
 }
 
+// Layer 3: network analysis
+function layerNetwork(state) {
+  const l3 = state && state.layer3;
+  const findings = (l3 && l3.findings) || [];
+  const hosts = Object.entries((state && state.requestsByHost) || {});
+  const counted = findings.filter((f) => f.severity !== "weak");
+
+  let status = "ok", chip = "Clear";
+  if (!state || (!hosts.length && !findings.length)) { status = "idle"; chip = "No data"; }
+  else if (l3 && l3.level === "flagged") { status = "alert"; chip = "Flagged"; }
+  else if (l3 && l3.level === "watch") { status = "watch"; chip = "Worth a look"; }
+
+  const body = h("div", null);
+  for (const group of NET_GROUPS) {
+    body.append(section(group.title));
+    const rows = findings.filter((f) => group.kinds.includes(f.kind));
+    if (rows.length) body.append(...rows.map(findingRow));
+    else body.append(h("p", { class: "muted" }, group.none));
+  }
+
+  body.append(section("Busiest hosts"));
+  if (hosts.length) {
+    hosts.sort((a, b) => b[1].count - a[1].count).slice(0, 6).forEach(([host, rec]) => {
+      const bad = findings.some((f) => f.host === host && f.severity !== "weak");
+      body.append(h("div", { class: "hostrow" + (bad ? " flagrow" : "") }, h("span", null, host), h("span", null, rec.count + " req")));
+    });
+  } else {
+    body.append(h("p", { class: "muted" }, "No requests captured yet."));
+  }
+  body.append(h("p", { class: "muted", style: "margin-top:8px" },
+    (l3 && l3.points ? "Layer 3 added +" + l3.points + " to the score. " : "") +
+    "Checks every request, WebSocket address, and the first few WebSocket messages (only yes/no flags are kept, never the message text). A host name or port is a hint, not proof."));
+
+  return { id: "network", title: "Layer 3 · Network analysis", status, chip,
+    summary: hosts.length + " hosts · " + counted.length + " flagged", body };
+}
+
+// Layer 4: threat intelligence (local list + VirusTotal)
 function layerVt(state) {
   const vt = state && state.vt;
+  const local = ((state && state.layer3 && state.layer3.findings) || []).filter((f) => f.kind === "pool_domain" || f.kind === "miner_service");
+
   let status = "idle", chip = "Not checked", summary = "Press “Check with VirusTotal”";
   if (vt && vt.checked) {
     if (vt.malicious > 0) { status = "alert"; chip = "Malicious"; summary = vt.malicious + " indicator(s) flagged"; }
     else if (vt.suspicious > 0) { status = "watch"; chip = "Suspicious"; summary = vt.suspicious + " indicator(s) look odd"; }
     else { status = "ok"; chip = "Clear"; summary = "Nothing flagged"; }
   }
+  if (local.length && status !== "alert") {
+    status = "alert"; chip = "Known miner host";
+    summary = local.length + " host(s) on the local blocklist";
+  }
+
   const body = h("div", null);
+  body.append(section("Local blocklist (offline)"));
+  if (local.length) {
+    local.forEach((f) => body.append(h("div", { class: "hostrow flagrow" }, h("span", null, f.host), h("span", null, f.kind === "pool_domain" ? "mining pool" : "miner service"))));
+  } else {
+    body.append(h("p", { class: "muted" }, "No known mining pool or miner service was contacted."));
+  }
+
+  body.append(section("VirusTotal"));
   for (const r of vtRows) {
     if (r.notFound) { body.append(h("div", { class: "hostrow" }, h("span", null, r.indicator), h("span", null, "not in VirusTotal"))); continue; }
-    const s = r.stats || {};
-    const flagged = (s.malicious || 0) > 0 || (s.suspicious || 0) > 0;
+    const st = r.stats || {};
+    const flagged = (st.malicious || 0) > 0 || (st.suspicious || 0) > 0;
     body.append(h("div", { class: "hostrow" + (flagged ? " flagrow" : "") },
       h("span", null, r.indicator),
-      h("span", null, (s.malicious || 0) + " malicious · " + (s.suspicious || 0) + " suspicious")));
+      h("span", null, (st.malicious || 0) + " malicious · " + (st.suspicious || 0) + " suspicious")));
   }
-  if (!vtRows.length) body.append(h("p", { class: "muted" }, "Checks this page’s host and the hosts it connects to. Free keys allow about 4 lookups a minute, so it can take a while."));
-  return { id: "vt", title: "VirusTotal", status, chip, summary, body };
+  if (!vtRows.length) {
+    body.append(h("p", { class: "muted" }, "Checks this page’s host and the hosts it connects to (big CDNs are skipped). Free keys allow about 4 lookups a minute, so it can take a while. Hosts that Layer 3 flags are looked up automatically when a key is saved."));
+  }
+  return { id: "vt", title: "Layer 4 · Threat intelligence", status, chip, summary, body };
 }
 
 // ---------- render ----------
@@ -302,9 +370,11 @@ function render() {
 
   $("pageHost").textContent = (state && state.hostname) || "No page data";
   $("verdict").dataset.tier = tier;
-  $("verdictWord").textContent = TIER_WORD[tier];
-  $("scoreText").textContent = state ? (state.score || 0) + " / 100" : "";
-  $("verdictWhy").textContent = explain(state);
+  const trusted = !!(state && state.trusted);
+  $("verdictWord").textContent = trusted ? "Trusted by you" : TIER_WORD[tier];
+  $("scoreText").textContent = state ? (trusted ? "not scored" : (state.score || 0) + " / 100") : "";
+  $("verdictWhy").textContent = trusted ? "You marked this site as trusted, so it is not scored and raises no alerts. Change this in Settings." : explain(state);
+  renderBreakdown(state, trusted);
   $("marker").style.left = (state ? Math.min(99, Math.max(1, state.score || 0)) : 0) + "%";
   $("marker").style.display = state ? "block" : "none";
   $("zonebar").setAttribute("aria-label", state ? "Suspicion score " + (state.score || 0) + " out of 100" : "Not scanned");
@@ -348,6 +418,28 @@ function render() {
   $("measureBtn").textContent = busy.measure ? "Measuring (8 s)…" : "Measure this tab";
   $("vtBtn").disabled = busy.vt || tabId == null;
   $("vtBtn").textContent = busy.vt ? "Checking (takes a while)…" : "Check with VirusTotal";
+  $("trustBtn").disabled = !(state && state.hostname);
+  $("trustBtn").textContent = trusted ? "Stop trusting this site" : "Trust this site";
+}
+
+// A thin bar under the score showing which layers it came from (hover for names).
+const PART_STYLE = [
+  ["behavior", "Page behavior", "#3B82C4"], ["network", "Network (L3)", "var(--alert)"], ["intel", "Threat intel (L4)", "#8A63C9"],
+  ["static", "Static scan (L1)", "var(--accent)"], ["dynamic", "Dynamic (L2)", "var(--watch-fill)"]
+];
+function renderBreakdown(state, trusted) {
+  const box = $("breakdownBar");
+  box.replaceChildren();
+  const b = state && state.breakdown;
+  const total = b && PART_STYLE.reduce((n, [k]) => n + (b[k] || 0), 0);
+  box.hidden = !total || trusted;
+  if (box.hidden) return;
+  for (const [key, label, color] of PART_STYLE) {
+    if (!b[key]) continue;
+    const seg = h("span", { title: label + ": +" + b[key], style: "flex-grow:" + b[key] + ";background:" + color }, "");
+    box.append(seg);
+  }
+  box.append(h("small", null, "Score comes from: " + PART_STYLE.filter(([k]) => b[k]).map(([k, label]) => label + " +" + b[k]).join(" · ")));
 }
 
 // ---------- data ----------
@@ -436,12 +528,7 @@ $("measureBtn").addEventListener("click", async () => {
   busy.measure = true; notice = null; render();
   try {
     const resp = await chrome.runtime.sendMessage({ type: "LAYER2_MEASURE_NOW", tabId, seconds: 8 });
-    if (!resp || !resp.ok) {
-      const error = resp && resp.error;
-      if (error === "no_permission") notice = { text: "Turn on “Precise per-tab measurement” in settings first. Chrome will ask your permission.", settings: true };
-      else if (error === "busy") notice = { text: "A measurement is already running for this tab." };
-      else notice = { text: "JackTrap could not measure this tab. Another tool may be attached to it, or it is a browser page such as chrome://." };
-    }
+    if (!resp || !resp.ok) notice = { text: measureErrorText(resp) };
   } catch (e) {
     notice = { text: "The measurement was interrupted. Try again." };
   }
@@ -449,6 +536,18 @@ $("measureBtn").addEventListener("click", async () => {
   open.add("behavior");
   await refreshState();
 });
+
+function measureErrorText(resp) {
+  const error = resp && resp.error;
+  if (error === "no_permission") return "Chrome’s debugger is not available to JackTrap. Reload the extension on chrome://extensions and try again.";
+  if (error === "busy") return "A measurement is already running for this tab.";
+  if (error === "restricted_page") return "Chrome does not allow measuring this kind of page (chrome://, the Web Store, extension pages). Open a normal website in this tab.";
+  if (error === "other_debugger") return "Another tool is already debugging this tab (often DevTools or another extension). Close it for this tab and try again.";
+  if (error === "no_tab") return "JackTrap can’t find this tab. Close the popup and open it again on the tab you want.";
+  if (error === "no_metrics") return "Chrome did not return any numbers for this tab. Reload the page and try again.";
+  return "JackTrap could not attach to this tab." + (resp && resp.detail ? " Chrome said: " + resp.detail : "") +
+    " For local files, turn on “Allow access to file URLs” for JackTrap.";
+}
 
 $("vtBtn").addEventListener("click", async () => {
   busy.vt = true; notice = null; render();
@@ -460,6 +559,10 @@ $("vtBtn").addEventListener("click", async () => {
       const all = [...(resp.domainResults || []), ...(resp.ipResults || [])];
       if (all.some((r) => r && r.error === "no_api_key")) {
         notice = { text: "Add a VirusTotal API key in settings to use this check.", settings: true };
+      } else if (all.some((r) => r && r.error === "bad_key")) {
+        notice = { text: "VirusTotal did not accept the API key. Check it in settings.", settings: true };
+      } else if (all.some((r) => r && r.error === "rate_limited")) {
+        notice = { text: "VirusTotal says there were too many lookups. Wait a minute and try again." };
       }
     }
   } catch (e) {
@@ -472,6 +575,13 @@ $("vtBtn").addEventListener("click", async () => {
 });
 
 $("settingsBtn").addEventListener("click", () => chrome.runtime.openOptionsPage());
+$("trustBtn").addEventListener("click", async () => {
+  const state = latest.state;
+  if (!state || !state.hostname) return;
+  await chrome.runtime.sendMessage({ type: "TRUST_HOST", host: state.hostname, trusted: !state.trusted });
+  await refreshState();
+});
+
 $("dashBtn").addEventListener("click", () => chrome.tabs.create({ url: chrome.runtime.getURL("dashboard.html") }));
 
 // ---------- start ----------
@@ -479,9 +589,10 @@ $("dashBtn").addEventListener("click", () => chrome.tabs.create({ url: chrome.ru
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   tabId = tab ? tab.id : null;
   render();
-  await refreshState();
-  await loadVtRows();
+  // Paint first, then fill in. (Reading every saved VirusTotal result used to delay the popup.)
   refreshSystem();
+  await refreshState();
+  loadVtRows();
   setInterval(refreshState, 3000);
   setInterval(refreshSystem, 3000);
 })();

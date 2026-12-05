@@ -1,134 +1,64 @@
-# JackTrap (Chrome MV3)
+# JackTrap 1.4.0
 
-A browser extension that watches for cryptojacking-style behavior per
-open site, and cross-checks the domains/IPs it sees against VirusTotal.
+Layered, in-browser cryptojacking detection for Chrome (Manifest V3). Final Year Project.
 
-## What it actually does (and doesn't)
+## Folder map
+```
+jacktrap-1.4.0/
+  extension/        <- the extension. chrome://extensions > Developer mode > Load unpacked > pick THIS folder
+  test-pages/       <- safe demo pages + a fake mining pool (npm run demo)
+  tests/            <- automated tests (npm test)
+  eslint.config.js  .gitignore  package.json  package-lock.json  README.md
+```
+Files in `extension/` are named after the layer whose logic they hold:
 
-Browser extensions run inside a sandbox with **no API to read OS processes,
-per-process CPU/RAM, or hash an arbitrary running executable**. This is true
-on every Chrome channel, including plain stable Chrome with no flags — it's
-not a "switch to Canary/Dev" situation. Chrome's only API that exposes that
-level of detail, `chrome.processes`, is restricted to extensions that are
-force-installed by enterprise policy; a normal unpacked or Web Store install
-never gets it, on any channel. Going further would require a separate native
-application talking to the OS (Native Messaging).
+| File | Layer | What it holds |
+|---|---|---|
+| `layer0_system.js` | 0 Machine | whole-computer CPU and memory readings |
+| `layer1_signatures.js`, `layer1_static.js`, `layer1_page_scan.js` | 1 Static | the word list, the scoring/scanning logic, the page-side script collector |
+| `layer2_dynamic.js`, `layer2_measure.js`, `layer2_3_page_hook.js` | 2 Dynamic | per-tab scoring, the debugger measurement of one tab, the in-page sensors (also feeds Layer 3) |
+| `layer3_network.js` | 3 Network | pools, Stratum, miner WebSockets, wallets, odd hosts/ports/files |
+| `layer4_intel.js` | 4 Threat intel | VirusTotal lookups, rate limiting, caching, verdicts |
+| `background.js` | conductor | one state per tab, scoring, history, messages, settings cache |
+| `popup.*`, `dashboard.*`, `options.*`, `charts.js/.css`, `theme.css` | UI | popup, dashboard, settings, shared charts and theme |
+| `export.js` | export | CSV and JSON builders |
 
-What a normal extension *can* get, and what this one uses:
+## How it runs
+1. **Sensors.** In every page, `layer2_3_page_hook.js` (page context) counts workers, WebAssembly, canvas/GPU contexts, event-loop delay and long tasks, and inspects the first few WebSocket messages for Stratum/miner patterns. `layer1_page_scan.js` sends the page's script text. Neither blocks anything.
+2. **Background.** `background.js` receives those readings, plus every network request (webRequest), and keeps one state per tab. Network requests are checked by Layer 3; scripts by Layer 1; behavior by Layer 2.
+3. **Heavier checks only when needed.** Layer 0 reads machine CPU every N minutes (Settings). Only when the machine is busy does Layer 1 download script files; only when you press Measure (or turn on auto-measure) does Layer 2 attach Chrome's debugger to ONE tab for ~8 s.
+4. **Score.** Each layer adds points (ceilings: threat intel 70, network 60, static 50, dynamic 30, page behavior). The total is capped at 100: 0-29 low, 30-59 elevated, 60+ high. The popup and dashboard show where every point came from.
+5. **Everything stays in the browser.** The only outside call is the VirusTotal lookup, with your own key.
 
-**Whole-machine CPU & memory** (`chrome.system.cpu`, `chrome.system.memory`
-— available on stable Chrome, no special install needed)
-- Shown live in the popup and in a dashboard panel, refreshed every few
-  seconds while either is open
-- This is system-wide, not per-tab — there's no way for an extension to
-  attribute it to one tab. The intended use is correlation: if this spikes
-  at the same time one specific tracked tab's WASM/Worker/long-task numbers
-  spike, that combination is a much stronger signal than either alone
-- The background worker also samples this once a minute via `chrome.alarms`
-  (so it keeps working even with no popup/dashboard open) and logs a
-  `system_cpu_high` event when usage crosses 85%, tagging whichever tracked
-  tab currently has the highest suspicion score as a best-effort hint — not
-  a confirmed cause
+## What you see
+- **Popup:** verdict, score, a thin "where the score came from" bar, and one expandable row per layer. Buttons: Scan this page, Measure this tab, Check with VirusTotal, Trust this site.
+- **Dashboard (live, refreshes every few seconds):** KPI cards, risk donut and per-tab bars (click to open a tab), a detail card per tab (layer status strip, score breakdown, the tab's own CPU split into main thread vs workers, history charts you can hover), sortable tab table, network findings with charts, threat-intel bars, live machine CPU/memory chart, event timeline, a **Health check** (is every part working?), and CSV/JSON export.
+- **Settings:** the five-layer pipeline with live status, what can add to a score, signature words with a donut, VirusTotal key and automatic lookups, trusted sites, storage meters, segmented controls.
 
-And per open tab, the closest legitimate signals a browser *can* see:
+## Run the demos (best for FYP-1 presentations)
+```
+npm install        # once
+npm run demo       # serves http://localhost:8000 and a FAKE pool on ws://localhost:8892
+```
+1. Load the extension, open `http://localhost:8000/dynamic-demo.html`, press **Start guided tour**. Every 30 s it changes the load; when it says "measure now", press **Measure this tab** in the popup and compare with the highlighted "what JackTrap should show" row. Real-Chrome results on a one-core test machine: idle 0.7%, one busy main thread 92.5% (main thread 92.4%), two/four/six busy workers about 96% on the workers with Chrome's own worker count 2/4/6.
+2. Open `http://localhost:8000/miner-simulation.html`, press **Run everything**, then open the dashboard. Layer 1 (miner words and a fake wallet), Layer 3 (known pool, miner service, miner file name, Stratum login and job over a WebSocket, wallet), Layer 2 (Blob worker with miner code, WebAssembly export `cryptonight_hash`) all light up, and the score reaches 100. Nothing is mined.
+3. Dashboard > Export to save the evidence as CSV/JSON.
 
-**Network artifacts** (`background.js`, `webRequest` API)
-- Every host contacted, request count, resolved IP (where Chrome exposes it),
-  ports, and request types
-- Flags connections to known stratum/mining-pool ports (3333, 4444, 5555,
-  7777, 8080, 9999, 14444, etc.) or hostnames containing mining-related
-  keywords (xmr, monero, stratum, nanopool, coinhive, cryptonight, etc.)
-
-**In-page resource-abuse heuristics** (`page-hook.js`, injected into the
-page's real JS context)
-- `WebAssembly.instantiate/compile` call counts — most browser miners run as
-  WASM for speed
-- `Worker` creation counts and filenames — miners often run in a background
-  Worker to survive tab throttling
-- `WebSocket` connections and their destination host/port — the stratum
-  mining protocol is frequently tunneled over WebSocket
-- Long-task blocking (`PerformanceObserver` `longtask` entries) — sustained
-  main-thread saturation is a strong CPU-abuse proxy since extensions can't
-  read real per-tab CPU%
-- JS heap growth via `performance.memory` sampling (Chrome-only, coarse)
-
-These combine into a 0–100 suspicion score shown in the popup and as a
-toolbar badge, per tab, reset on each new page navigation.
-
-**VirusTotal (signature-based reputation only)**
-- Looks up the page's own host, any flagged suspicious hosts, and their
-  resolved IPs against VT's `/domains` and `/ip_addresses` endpoints
-- Reads `last_analysis_stats` (malicious/suspicious/harmless/undetected
-  counts) — this is signature/vendor-verdict based, not the extension doing
-  its own detection
-- Capped at 5 domain + 3 IP lookups per click, 16s apart, with a 1-hour
-  cache, to stay under the free API's ~4 req/min limit
-
-## Full dashboard (all tabs + logs)
-
-The popup shows one tab at a time. Click **"Open full dashboard (all tabs + logs)"**
-at the bottom of the popup to open `dashboard.html` in its own browser tab, which shows:
-
-- **Tracked tabs** — every tab JackTrap currently has signals for, sorted by
-  suspicion score, with the same WASM/Worker/WebSocket/long-task counts as
-  the popup but side by side across tabs.
-- **Event log** — a persistent, filterable timeline (stored in
-  `chrome.storage.local`, capped at 300 entries) of new suspicious
-  connections, score-tier crossings (elevated/high), VirusTotal scan
-  results, and system-wide CPU spikes (≥85%), across all tabs, that
-  survives popup closes and service-worker restarts until you clear it.
-
-## Install (unpacked)
-
-1. `chrome://extensions`
-2. Enable "Developer mode" (top right)
-3. "Load unpacked" → select this folder
-4. Click the toolbar icon on any site to see its score; open the extension's
-   **Options** page to set/replace your VirusTotal API key
-
-## Known limitations
-
-- Service workers in MV3 can be terminated when idle; per-tab stats are kept
-  in memory only, so a long-idle tab's history may reset on next activity.
-- `performance.memory` is coarse and Chrome-only.
-- VT free-tier rate limits mean a full scan of a page with many hosts will
-  only check the top few per click — click again to check more (results are
-  cached).
-- This is a detection *aid*, not a guarantee — false positives (e.g. a
-  legitimate site that happens to use WASM/Workers heavily) and false
-  negatives (well-obfuscated miners) are both possible.
-
-
-## Layer 1: static JavaScript scanner
-
-Reads a page's JavaScript for words miners use, without running it.
-Files: `layer1.js` (the scanner), `signatures.js` (the word list),
-`layer1_scan.js` (collects scripts inside the page), `settings.js`.
-
-- **Always (cheap):** inline `<script>` code and script file addresses are scanned when the page loads. Scripts added in the first minute are scanned too.
-- **Only when busy (heavier):** external script files are downloaded (cache first, 300 KB max each, no cookies) and scanned when system CPU is at or above the level set on the settings page, or when you press **Scan this page now**.
-- **Strength:** strong words (coinhive, cryptonight, miner.start(, xmrig...) earn the most points. Possible words (WebAssembly.instantiate, stratum, hashrate) earn a little. Weak words (worker, wallet, pool) count only next to a stronger word.
-- **Points:** a strong sign adds 15 + 7 per strong word (+3 per possible word) to the 0-100 score, capped at 50. Possible words alone add at most 12.
-- **Limits:** obfuscated code (`"coin" + "hive"`) is missed, and only the top frame of a page is read.
-
-## Development
-
-```bash
-npm ci
+## Tests and lint
+```
+npm test           # 10 test files, unit + integration + UI (jsdom) + fake-pool end to end
 npm run lint
-npm test
 ```
 
-Load the `extension/` folder with **Load unpacked** in `chrome://extensions`.
-To try the scanner: `cd test-pages && python3 -m http.server 8000`, then open
-`http://localhost:8000/fake-miner.html`, `external.html` and `obfuscated.html`.
+## Honest limits (say these in the report)
+- Chrome gives extensions no per-tab GPU % and no thread count; workers and GPU-context counts are the closest signals.
+- Per-tab CPU comes from the tab's renderer process. Tabs of one site can share it, and a miner inside a **cross-site iframe** runs in another process and is not covered (the page sensors also run in the top frame only).
+- Host/port/domain lists are hints. Static scanning misses code that hides its words. Wallet detection is Monero only.
+- Measured on a one-core machine here: multi-core scaling (for example 400% for four workers) follows from the same arithmetic but should be re-checked on your own PC with the demo page.
 
-Branches: `main` (stable) <- `dev` <- `feature/*`, merged by Pull Request.
-CI runs lint and tests on every push. Pushing a tag like `v0.2-mid1` builds the
-extension zip and attaches it to a GitHub Release.
-
-The VirusTotal key is entered on the settings page and stored in the browser.
-Never put it in code or commit it.
+## What changed
+- 1.2.0 -> 1.3.0: Layer 2 per tab (Measure button fixed), Layer 3 network analysis, Layer 4 intel, export, speed fixes.
+- 1.3.0 -> 1.4.0: layer-named files, charts everywhere (dashboard + settings), score breakdown and history, health check, trusted sites, demo pages with a fake Stratum pool, shared theme, ESLint, 10 test files.
 
 ## Layer 1 static analysis (FYP-1)
 

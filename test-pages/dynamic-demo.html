@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JackTrap · Dynamic layer demo</title>
+<style>
+  :root { color-scheme: light dark; --paper:#F2F5F4; --card:#fff; --line:#D9E1DF; --ink:#16262B; --muted:#586C70; --brand:#0D3B47; --accent:#0E7C86; --accent-bg:#DDEFF1; --ok:#17754A; --watch:#8A5200; --watch-fill:#E3A008; --alert:#B3262F; }
+  @media (prefers-color-scheme: dark) { :root { --paper:#0F1B1E; --card:#16272B; --line:#294045; --ink:#E6EFEE; --muted:#9DB2B4; --brand:#0A2A33; --accent:#4FB6C2; --accent-bg:#183C42; --ok:#53C28B; --watch:#F0B43C; --alert:#FF7A82; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui,"Segoe UI",sans-serif; background:var(--paper); color:var(--ink); }
+  header { background:var(--brand); color:#F2F5F4; padding:14px 28px; } header h1 { margin:0; font-size:18px; } header p { margin:2px 0 0; font-size:12px; opacity:.8; }
+  main { max-width:1040px; margin:0 auto; padding:20px 20px 60px; display:grid; gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; }
+  h2 { margin:0 0 6px; font-size:15px; } p.hint { margin:0 0 12px; color:var(--muted); font-size:12.5px; }
+  .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }
+  .ctl { display:grid; grid-template-columns:150px 1fr 70px; gap:10px; align-items:center; padding:5px 0; }
+  .ctl label { font-weight:600; font-size:13px; } .ctl output { text-align:right; font-variant-numeric:tabular-nums; color:var(--muted); }
+  input[type=range] { width:100%; accent-color:var(--accent); }
+  button { font:inherit; font-weight:600; padding:7px 13px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
+  button:hover { border-color:var(--accent); } button.primary { background:var(--brand); color:#F2F5F4; border-color:var(--brand); }
+  button.on { background:var(--accent-bg); border-color:var(--accent); }
+  .row { display:flex; flex-wrap:wrap; gap:8px; }
+  .big { font-size:30px; font-weight:700; font-variant-numeric:tabular-nums; line-height:1.1; } .lbl { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); font-weight:600; }
+  .stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+  .stat { background:var(--paper); border:1px solid var(--line); border-radius:10px; padding:10px 12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; } th,td { text-align:left; padding:7px 9px; border-bottom:1px solid var(--line); } th { font-size:11px; text-transform:uppercase; color:var(--muted); letter-spacing:.04em; }
+  tr.active td { background:var(--accent-bg); font-weight:600; }
+  .tour { display:flex; align-items:center; gap:14px; flex-wrap:wrap; } #tourText { font-weight:600; } #tourBar { height:8px; border-radius:99px; background:var(--line); overflow:hidden; flex:1; min-width:160px; } #tourBar i { display:block; height:100%; width:0; background:var(--accent); }
+  .pill { display:inline-block; padding:2px 10px; border-radius:99px; font-size:12px; font-weight:700; background:var(--accent-bg); }
+  canvas { width:100%; height:70px; border-radius:8px; background:var(--paper); border:1px solid var(--line); display:block; }
+  .step { padding:10px 12px; border-left:4px solid var(--watch-fill); background:var(--paper); border-radius:6px; margin-top:10px; font-size:13px; }
+  @media (max-width:800px){ .grid,.stats{grid-template-columns:1fr 1fr} .ctl{grid-template-columns:1fr 1fr 60px} }
+</style>
+</head>
+<body>
+<header><h1>JackTrap · Dynamic layer demo</h1><p>Burns a KNOWN amount of CPU, memory and workers in this one tab, so you can see Layer 2 report it. Nothing here mines anything.</p></header>
+<main>
+
+  <div class="card">
+    <h2>1 · Guided tour (easiest)</h2>
+    <p class="hint">Runs five loads for 30 seconds each. Keep THIS tab in front. When the tour says “measure now”, open the JackTrap popup and press <b>Measure this tab</b> (or press Measure on the dashboard). Then compare with the highlighted row below.</p>
+    <div class="tour">
+      <button class="primary" id="tourBtn">Start guided tour</button>
+      <button id="tourStop">Stop</button>
+      <span id="tourText">Not running.</span>
+      <div id="tourBar"><i></i></div>
+    </div>
+    <div class="step" id="tourStep" hidden></div>
+  </div>
+
+  <div class="card">
+    <h2>2 · What JackTrap should show</h2>
+    <p class="hint">“Tab CPU” is % of ONE core (100 = one core fully busy). Numbers should land inside the range, give or take a few percent.</p>
+    <table id="expect">
+      <thead><tr><th>Load</th><th>Tab CPU</th><th>Main thread</th><th>Workers/other</th><th>Live workers</th><th>Layer 2 level</th></tr></thead>
+      <tbody>
+        <tr data-p="idle"><td>Idle</td><td>0–5 %</td><td>~0 %</td><td>~0 %</td><td>0</td><td>Calm</td></tr>
+        <tr data-p="main"><td>1 busy main thread</td><td>90–100 %</td><td>90–100 %</td><td>~0 %</td><td>0</td><td>Busy (event loop delayed)</td></tr>
+        <tr data-p="w2"><td>2 busy workers</td><td>180–200 %</td><td>~0 %</td><td>180–200 %</td><td>2</td><td>Busy</td></tr>
+        <tr data-p="w4"><td>4 busy workers</td><td>360–400 %</td><td>~0 %</td><td>360–400 %</td><td>4</td><td>Busy → Heavy on a 4–8 core PC</td></tr>
+        <tr data-p="miner"><td>Miner-like: 6 workers + 128 MB WebAssembly</td><td>540–600 %</td><td>~0 %</td><td>540–600 %</td><td>6</td><td>Heavy</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>3 · Make your own load</h2>
+      <p class="hint">Move the sliders; the numbers on the right are what you asked for.</p>
+      <div class="ctl"><label for="main">Main thread</label><input id="main" type="range" min="0" max="100" step="5" value="0"><output id="mainO">0 %</output></div>
+      <div class="ctl"><label for="wn">Busy workers</label><input id="wn" type="range" min="0" max="8" value="0"><output id="wnO">0</output></div>
+      <div class="ctl"><label for="wl">Load per worker</label><input id="wl" type="range" min="10" max="100" step="10" value="100"><output id="wlO">100 %</output></div>
+      <div class="ctl"><label for="mem">JS memory</label><input id="mem" type="range" min="0" max="400" step="20" value="0"><output id="memO">0 MB</output></div>
+      <div class="ctl"><label for="wasm">WebAssembly memory</label><input id="wasm" type="range" min="0" max="256" step="16" value="0"><output id="wasmO">0 MB</output></div>
+      <div class="row" style="margin-top:10px">
+        <button id="gl">+ WebGL context</button><button id="freeze">Freeze 1 s</button><button id="anim">Animation: off</button><button id="reset">Reset all</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>4 · Presets</h2>
+      <p class="hint">One click sets the sliders for you.</p>
+      <div class="row">
+        <button data-preset="idle">Idle</button><button data-preset="main">1 busy main thread</button><button data-preset="w2">2 busy workers</button>
+        <button data-preset="w4">4 busy workers</button><button data-preset="video">Video-like</button><button data-preset="game">Game-like</button><button data-preset="miner">Miner-like</button>
+      </div>
+      <p class="hint" style="margin-top:12px">Video and game presets are busy too, which is why JackTrap never convicts on CPU alone: a miner needs several signs together (many workers + heavy CPU + other layers).</p>
+      <canvas id="cv" width="600" height="70"></canvas>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>5 · What this page asked for, and what it sees itself</h2>
+    <p class="hint">Expected tab CPU is simply the sum of what the sliders request. “Own event-loop delay” is measured the same way JackTrap's in-page sensor does it, so you can compare it with the dashboard's “Event-loop delay” chart.</p>
+    <div class="stats">
+      <div class="stat"><div class="lbl">Expected tab CPU</div><div class="big" id="eCpu">0 %</div></div>
+      <div class="stat"><div class="lbl">Expected main / workers</div><div class="big" id="eSplit">0 / 0</div></div>
+      <div class="stat"><div class="lbl">Live workers</div><div class="big" id="eWorkers">0</div></div>
+      <div class="stat"><div class="lbl">Own event-loop delay (p95)</div><div class="big" id="eLag">0 ms</div></div>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { main: 0, wn: 0, wl: 100, mem: 0, wasm: 0 };
+let workers = [], hold = [], anim = false;
+
+// ---------- load generators ----------
+// Main thread: busy for (load%) of every 100 ms.
+let mainTimer = null;
+function applyMain() {
+  clearInterval(mainTimer); mainTimer = null;
+  if (state.main <= 0) return;
+  mainTimer = setInterval(() => { const end = performance.now() + state.main; while (performance.now() < end) {} }, 100);
+}
+// Workers: each runs its own duty cycle.
+const WORKER_SRC = `
+  let load = 1;
+  onmessage = (e) => { load = e.data; };
+  function spin() {
+    const slice = 100, busy = Math.min(slice, load * slice);
+    const end = performance.now() + busy; while (performance.now() < end) {}
+    setTimeout(spin, Math.max(0, slice - busy));
+  }
+  spin();`;
+function applyWorkers() {
+  const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+  while (workers.length > state.wn) workers.pop().terminate();
+  while (workers.length < state.wn) workers.push(new Worker(url));
+  workers.forEach((w) => w.postMessage(state.wl / 100));
+}
+function applyMemory() {
+  hold = [];
+  for (let i = 0; i < state.mem / 20; i++) { const a = new Uint8Array(20 * 1024 * 1024); for (let j = 0; j < a.length; j += 4096) a[j] = 1; hold.push(a); }
+}
+// A tiny WebAssembly module that imports a memory, so JackTrap can see how big it is.
+const WASM_BYTES = new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 2,0x0c,1,3,0x65,0x6e,0x76,3,0x6d,0x65,0x6d,2,0,1]);
+let wasmMem = null;
+async function applyWasm() {
+  wasmMem = null;
+  if (state.wasm <= 0) return;
+  wasmMem = new WebAssembly.Memory({ initial: state.wasm * 16 }); // 64 KB pages
+  new Uint8Array(wasmMem.buffer)[0] = 1;
+  try { await WebAssembly.instantiate(WASM_BYTES, { env: { mem: wasmMem } }); } catch (e) { console.warn(e); }
+}
+function applyAll() {
+  applyMain(); applyWorkers(); applyMemory(); applyWasm(); refreshUi();
+}
+
+// ---------- UI ----------
+const outs = { main: (v) => v + ' %', wn: (v) => v, wl: (v) => v + ' %', mem: (v) => v + ' MB', wasm: (v) => v + ' MB' };
+function refreshUi() {
+  for (const k of Object.keys(outs)) { $(k).value = state[k]; $(k + 'O').textContent = outs[k](state[k]); }
+  const w = state.wn * state.wl;
+  $('eCpu').textContent = (state.main + w) + ' %';
+  $('eSplit').textContent = state.main + ' / ' + w;
+  $('eWorkers').textContent = state.wn;
+}
+for (const k of Object.keys(outs)) $(k).addEventListener('input', () => { state[k] = Number($(k).value); refreshUi(); });
+for (const k of ['main', 'wn', 'wl']) $(k).addEventListener('change', () => { applyMain(); applyWorkers(); });
+$('mem').addEventListener('change', applyMemory);
+$('wasm').addEventListener('change', applyWasm);
+
+const PRESETS = {
+  idle:  { main: 0, wn: 0, wl: 100, mem: 0, wasm: 0, anim: false },
+  main:  { main: 95, wn: 0, wl: 100, mem: 0, wasm: 0, anim: false },
+  w2:    { main: 0, wn: 2, wl: 100, mem: 0, wasm: 0, anim: false },
+  w4:    { main: 0, wn: 4, wl: 100, mem: 0, wasm: 0, anim: false },
+  video: { main: 15, wn: 0, wl: 100, mem: 60, wasm: 0, anim: true },
+  game:  { main: 40, wn: 1, wl: 30, mem: 120, wasm: 0, anim: true },
+  miner: { main: 0, wn: 6, wl: 100, mem: 0, wasm: 128, anim: false }
+};
+function preset(name) {
+  Object.assign(state, PRESETS[name]); setAnim(PRESETS[name].anim);
+  applyAll();
+  document.querySelectorAll('#expect tr[data-p]').forEach((tr) => tr.classList.toggle('active', tr.dataset.p === name));
+}
+document.querySelectorAll('button[data-preset]').forEach((b) => b.addEventListener('click', () => { stopTour(); preset(b.dataset.preset); }));
+$('reset').addEventListener('click', () => { stopTour(); preset('idle'); });
+$('freeze').addEventListener('click', () => { const end = performance.now() + 1000; while (performance.now() < end) {} });
+$('gl').addEventListener('click', () => { const c = document.createElement('canvas'); c.getContext('webgl'); $('gl').textContent = '+ WebGL context (' + (++glCount) + ')'; });
+let glCount = 0;
+
+// ---------- animation (looks like video / a game) ----------
+const cv = $('cv'), g = cv.getContext('2d'); let t = 0;
+function setAnim(on) { anim = on; $('anim').textContent = 'Animation: ' + (on ? 'on' : 'off'); $('anim').classList.toggle('on', on); if (on) requestAnimationFrame(draw); }
+function draw() { if (!anim) { g.clearRect(0, 0, 600, 70); return; } t += 0.08; g.clearRect(0, 0, 600, 70); for (let i = 0; i < 40; i++) { g.fillStyle = `hsl(${(t * 40 + i * 9) % 360},70%,55%)`; g.fillRect(i * 15, 35 + Math.sin(t + i / 3) * 25 - 5, 10, 10); } requestAnimationFrame(draw); }
+$('anim').addEventListener('click', () => setAnim(!anim));
+
+// ---------- own event-loop delay (same idea as JackTrap's sensor) ----------
+const lags = []; let last = performance.now();
+setInterval(() => { const now = performance.now(); lags.push(Math.max(0, now - last - 100)); last = now; if (lags.length > 40) lags.shift(); }, 100);
+setInterval(() => { const s = lags.slice().sort((a, b) => a - b); $('eLag').textContent = s.length ? Math.round(s[Math.min(s.length - 1, Math.floor(s.length * 0.95))]) + ' ms' : '0 ms'; }, 1000);
+setInterval(() => { $('eWorkers').textContent = workers.length; }, 1000);
+
+// ---------- guided tour ----------
+const TOUR = [
+  { p: 'idle',  label: 'Idle',                          secs: 30 },
+  { p: 'main',  label: '1 busy main thread',            secs: 30 },
+  { p: 'w2',    label: '2 busy workers',                secs: 30 },
+  { p: 'w4',    label: '4 busy workers',                secs: 30 },
+  { p: 'miner', label: 'Miner-like (6 workers + WebAssembly)', secs: 30 }
+];
+let tourTimer = null;
+function stopTour() { clearInterval(tourTimer); tourTimer = null; $('tourText').textContent = 'Not running.'; $('tourBar').firstElementChild.style.width = '0'; $('tourStep').hidden = true; }
+function startTour() {
+  stopTour();
+  let i = 0, left = 0;
+  const begin = () => { preset(TOUR[i].p); left = TOUR[i].secs; };
+  begin();
+  tourTimer = setInterval(() => {
+    left--;
+    const cur = TOUR[i], done = cur.secs - left;
+    $('tourText').textContent = `Step ${i + 1} of ${TOUR.length}: ${cur.label} · ${left}s left`;
+    $('tourBar').firstElementChild.style.width = (done / cur.secs) * 100 + '%';
+    const step = $('tourStep'); step.hidden = false;
+    step.textContent = done < 8 ? 'Warming up… let the load settle (keep this tab in front).'
+      : left > 6 ? '▶ Measure now: press “Measure this tab” in the JackTrap popup, then compare with the highlighted row above. (It takes about 8 seconds.)'
+      : 'Almost done with this step.';
+    if (left <= 0) { i++; if (i >= TOUR.length) { preset('idle'); stopTour(); $('tourText').textContent = 'Tour finished. Everything is idle again.'; return; } begin(); }
+  }, 1000);
+}
+$('tourBtn').addEventListener('click', startTour);
+$('tourStop').addEventListener('click', () => { stopTour(); preset('idle'); });
+refreshUi();
+</script>
+</body>
+</html>

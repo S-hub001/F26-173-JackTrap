@@ -4,28 +4,54 @@
   <meta charset="utf-8" />
   <title>JackTrap settings</title>
   <link rel="stylesheet" href="theme.css" />
+  <link rel="stylesheet" href="charts.css" />
   <link rel="stylesheet" href="options.css" />
 </head>
 <body>
   <header class="bar">
-    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
-      <rect width="32" height="32" rx="8" fill="#0E7C86"/>
-      <polygon points="4,5 28,5 28,12 24,18 20,12 16,18 12,12 8,18 4,12" fill="#F2F5F4"/>
-      <circle cx="16" cy="24" r="3.2" fill="#E3A008"/>
-    </svg>
+    <img class="logo" src="icons/jacktrap_ext.png" width="30" height="30" alt="" />
     <div>
       <h1>JackTrap</h1>
       <p>Settings</p>
     </div>
+    <a class="btn onbrand push" href="dashboard.html">Open dashboard</a>
   </header>
+
+  <!-- Overview: how the layers fit together, and what each one can add to the score -->
+  <div class="hero" id="overview">
+    <div class="hero-inner">
+      <div class="hero-head">
+        <div>
+          <h2>How JackTrap decides</h2>
+          <p class="lead">Five layers look at a page from different sides. Cheap checks run first; heavier ones wake up only when something looks busy. Click a layer to jump to its settings.</p>
+        </div>
+        <div class="hero-cpu"><div id="heroGauge"></div><p class="muted small">Machine CPU now</p></div>
+      </div>
+      <div class="pipeline" id="pipeline" role="list"></div>
+      <div class="hero-grid">
+        <div>
+          <h3>What can add to a tab's score</h3>
+          <p class="help">Hover a bar. Every layer has a ceiling. * Page behavior can add up to 135 on its own, but a tab's total score is always capped at 100.</p>
+          <div id="scoreBuild"></div>
+        </div>
+        <div>
+          <h3>What the score means</h3>
+          <div class="zones" id="zones" role="img" aria-label="Score zones"></div>
+          <p class="help">Low and elevated scores are hints. A single layer cannot reach “high” by CPU alone: video and games are busy too.</p>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div class="shell">
     <nav class="side" aria-label="Settings sections">
+      <a href="#overview">Overview</a>
       <a href="#detection">Detection</a>
       <a href="#static">Static scanner</a>
       <a href="#signatures">Signatures</a>
       <a href="#dynamic">Dynamic behavior</a>
       <a href="#virustotal">VirusTotal</a>
+      <a href="#trusted">Trusted sites</a>
       <a href="#limits">What JackTrap can’t see</a>
       <a href="#data">Data</a>
     </nav>
@@ -82,6 +108,7 @@
       <section id="signatures">
         <h2>Signatures</h2>
         <p class="lead">The words Layer 1 looks for. Strong words earn the most points. Weak words only count when a strong or possible word is also present.</p>
+        <div class="sig-overview"><div id="sigDonut" class="donut-sm"></div><div id="sigLegend" class="legend vertical"></div></div>
         <div id="sigGroups"></div>
 
         <form class="addform" id="addForm" autocomplete="off">
@@ -105,16 +132,16 @@
         <div class="row">
           <div class="what">
             <label for="layer2Precise">Precise per-tab measurement</label>
-            <p class="help">Reads the CPU and memory of the tab’s own process with Chrome’s debugger, in short 8-second bursts. While it runs, Chrome shows a bar saying JackTrap is debugging the browser. Chrome will ask your permission when you turn this on.</p>
+            <p class="help">Lets JackTrap measure the CPU and memory of the tab you are looking at (just that tab) by itself when the machine is busy, in one 8-second burst, at most once every 5 minutes per tab. While it runs, Chrome shows a bar saying JackTrap is debugging the tab. The “Measure this tab” button in the popup and the Measure buttons on the dashboard work any time, whatever this switch says.</p>
           </div>
           <span class="switch"><input type="checkbox" role="switch" id="layer2Precise" /><span></span></span>
         </div>
-        <p class="help">With this on, JackTrap also measures the tab you are looking at every time the system check finds the CPU above the level chosen in the static scanner section. The “Measure this tab” button in the popup works any time.</p>
+        <p class="help">Automatic measuring only happens when the machine-wide CPU is at least 60% (or the level chosen in the static scanner section, if that is higher). Only the active tab is measured, never all tabs.</p>
       </section>
 
       <section id="virustotal">
         <h2>VirusTotal</h2>
-        <p class="lead">Used by the “Check with VirusTotal” button. The key stays in this browser only and is never synced.</p>
+        <p class="lead">Layer 4 (threat intelligence). Used by the “Check with VirusTotal” button and by automatic lookups. The key stays in this browser only and is never synced.</p>
         <div class="row stack">
           <div class="what">
             <label for="apiKey">API key</label>
@@ -126,7 +153,27 @@
             <button class="btn primary" type="button" id="saveKey">Save key</button>
           </div>
         </div>
+        <div class="row">
+          <div class="what">
+            <label for="autoIntel">Look up flagged hosts automatically</label>
+            <p class="help">When Layer 3 flags a host (a mining pool, a miner address, an odd port), JackTrap asks VirusTotal about just that host. Needs a key above. Each host is asked about at most once every 5 minutes, and answers are kept for an hour.</p>
+          </div>
+          <span class="switch"><input type="checkbox" role="switch" id="autoIntel" /><span></span></span>
+        </div>
         <p class="warn">Never commit a key to GitHub or paste it into a chat. If one has been shared, create a new key in VirusTotal and replace it here.</p>
+      </section>
+
+      <section id="trusted">
+        <h2>Trusted sites</h2>
+        <p class="lead">A trusted site is not scored and raises no alerts. Use it only for sites you control or fully trust (for example your own university portal): a hacked trusted site would stay silent.</p>
+        <div id="trustedList" class="chips"></div>
+        <form class="addform" id="trustForm" autocomplete="off">
+          <div class="addrow">
+            <input type="text" id="trustHost" placeholder="for example: portal.example.edu" maxlength="100" aria-label="Site to trust" />
+            <button class="btn primary" type="submit">Trust site</button>
+          </div>
+          <p class="help" id="trustError" role="alert"></p>
+        </form>
       </section>
 
       <section id="limits">
@@ -139,6 +186,7 @@
       <section id="data">
         <h2>Data</h2>
         <p class="lead">Everything JackTrap stores lives in this browser.</p>
+        <div id="meters" class="meters"></div>
         <div class="row">
           <div class="what">
             <p class="label">Event log</p>
@@ -166,7 +214,8 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="signatures.js"></script>
+  <script src="layer1_signatures.js"></script>
+  <script src="charts.js"></script>
   <script src="settings.js"></script>
   <script src="options.js"></script>
 </body>
