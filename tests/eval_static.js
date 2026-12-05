@@ -4,8 +4,8 @@
 // Optional: npm i --no-save javascript-obfuscator   (adds real-obfuscator variants)
 const fs = require('fs');
 const path = require('path');
-const SIGNATURES = require('../extension/signatures.js');
-const L1 = require('../extension/layer1.js');
+const SIGNATURES = require('../extension/layer1_signatures.js');
+const L1 = require('../extension/layer1_static.js');
 
 const { buildSamples } = require('./samples.js');
 const positives = Object.entries(buildSamples()).map(([name, text]) => ({ name, text }));

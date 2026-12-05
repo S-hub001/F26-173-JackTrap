@@ -42,6 +42,8 @@ function levelOfWeight(weight) {
 function makeSnippet(text, index, length) {
   const r = LAYER1_LIMITS.snippetRadius;
   const raw = text.slice(Math.max(0, index - r), index + length + r);
+  // the control characters in this pattern are intentional: they are stripped from page text
+  // eslint-disable-next-line no-control-regex
   return raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 90);
 }
 

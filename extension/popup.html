@@ -8,11 +8,7 @@
 </head>
 <body>
   <header class="top">
-    <!-- 1. Expanded the internal viewBox from 24x15 to 40x26 to give the icon canvas room to stretch -->
-    <svg class="logo" viewBox="0 0 40 26" width="40" height="26" aria-hidden="true" style="flex-shrink: 0; display: block;"> 
-      <!-- The inner image scales up to fill out the newly expanded 40x26 coordinate space -->
-      <image href="icons/jacktrap_ext.png" x="0" y="0" width="40" height="26" preserveAspectRatio="xMidYMid meet"/>
-    </svg>
+    <img class="logo" src="icons/jacktrap_ext.png" width="32" height="32" alt="" style="flex-shrink:0; display:block; object-fit:contain;" />
 
     <div class="who">
       <h1>JackTrap</h1>
@@ -35,6 +31,7 @@
       <i class="z ok"></i><i class="z watch"></i><i class="z alert"></i>
       <b class="marker" id="marker"></b>
     </div>
+    <div class="breakdown" id="breakdownBar" hidden></div>
     <div class="zonescale" aria-hidden="true">
       <span style="left:0">0</span><span style="left:30%">30</span><span style="left:60%">60</span><span style="left:100%">100</span>
     </div>
@@ -50,11 +47,13 @@
   </div>
   <div class="actions second">
     <button class="btn" id="vtBtn">Check with VirusTotal</button>
+    <button class="btn quiet" id="trustBtn">Trust this site</button>
   </div>
   <div class="foot">
     <button class="linkbtn" id="dashBtn">Open dashboard</button>
   </div>
 
+  <script src="layer3_network.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

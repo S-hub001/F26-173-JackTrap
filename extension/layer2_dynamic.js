@@ -174,6 +174,13 @@ function median(values) {
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
+// A measurement older than this no longer says what the tab is doing now.
+const PROCESS_FRESH_MS = 5 * 60 * 1000;
+function freshProcess(proc) {
+  if (!proc) return null;
+  return proc.measuredAt && Date.now() - proc.measuredAt > PROCESS_FRESH_MS ? null : proc;
+}
+
 // CPU alone never convicts: video and games are busy too. Points come from
 // several signals, and the biggest bonus is for "many workers AND busy".
 function scoreLayer2(l2) {
@@ -198,16 +205,17 @@ function scoreLayer2(l2) {
 
   let manyWorkers = false;
   const p = l2.page;
-  if (p) {
-    if (p.workersLive >= most) { points += 8; manyWorkers = true; reasons.push(p.workersLive + ' workers alive (this machine has ' + cores + ' cores)'); }
-    else if (p.workersLive >= half) { points += 4; manyWorkers = true; reasons.push(p.workersLive + ' workers alive (this machine has ' + cores + ' cores)'); }
-    if (p.wasmMemoryBytes >= LAYER2_LIMITS.wasmBigBytes) {
-      points += 4;
-      reasons.push('WebAssembly holds ' + Math.round(p.wasmMemoryBytes / 1048576) + ' MB');
-    }
+  const proc = freshProcess(l2.process);
+
+  // The page can hide its own workers, so Chrome's count (from a measurement) wins when it is higher.
+  const live = Math.max((p && p.workersLive) || 0, (proc && proc.workers) || 0);
+  if (live >= most) { points += 8; manyWorkers = true; reasons.push(live + ' workers alive (this machine has ' + cores + ' cores)'); }
+  else if (live >= half) { points += 4; manyWorkers = true; reasons.push(live + ' workers alive (this machine has ' + cores + ' cores)'); }
+  if (p && p.wasmMemoryBytes >= LAYER2_LIMITS.wasmBigBytes) {
+    points += 4;
+    reasons.push('WebAssembly holds ' + Math.round(p.wasmMemoryBytes / 1048576) + ' MB');
   }
 
-  const proc = l2.process;
   if (proc && proc.cpuPct != null) {
     if (proc.cpuPct >= 150) { points += 8; busyNow = true; reasons.push('This tab’s process uses ' + Math.round(proc.cpuPct) + '% of one core'); }
     else if (proc.cpuPct >= 80) { points += 4; busyNow = true; reasons.push('This tab’s process uses ' + Math.round(proc.cpuPct) + '% of one core'); }
@@ -230,6 +238,6 @@ function scoreLayer2(l2) {
 if (typeof module !== 'undefined') {
   module.exports = {
     LAYER2_LIMITS, emptyLayer2, cleanDynamic, mergeDynamic, metricsToMap,
-    processFromSeries, processFromNative, scoreLayer2, median
+    processFromSeries, processFromNative, scoreLayer2, median, freshProcess, PROCESS_FRESH_MS
   };
 }

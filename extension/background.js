@@ -1,29 +1,33 @@
-// ===== JackTrap — background service worker =====
+// ===== JackTrap — background service worker (v1.4.0) =====
+// This file is the conductor: it keeps one state object per tab, receives signals from every
+// layer, adds up the score and answers the popup and dashboard. The layer logic lives in:
+//   layer0_system.js   whole-machine CPU / memory
+//   layer1_static.js   signature scan of page scripts (+ layer1_signatures.js, layer1_page_scan.js)
+//   layer2_dynamic.js  per-tab behavior scoring (+ layer2_measure.js debugger, layer2_3_page_hook.js sensors)
+//   layer3_network.js  pools, Stratum, WebSocket miners, wallets, odd hosts/ports/files
+//   layer4_intel.js    local blocklist + VirusTotal
 // NOTE (important limitation): a browser extension has NO API to enumerate
-// OS-level processes, per-process CPU/RAM, or hash a running executable.
-// Everything here is derived from what the browser itself can observe:
-// network requests per tab, and in-page JS behavior signals relayed from
-// page-hook.js (WASM use, Worker/WebSocket creation, long-task blocking,
-// JS heap growth). That's the ceiling of what's possible without a native
-// helper app talking to the OS.
+// OS-level processes, per-process GPU use or thread counts. Per-tab numbers come
+// from two places:
+//   inside the page  -> page-hook.js (event loop delay, workers, WASM, heap ...)
+//   outside the page -> the debugger's Performance.getMetrics for ONE tab
+//                       (CPU of that tab's process, main thread, JS heap)
+// Layer 3 (network) and Layer 4 (threat intelligence) are described further down.
 
-/* global SIGNATURES, SETTINGS_KEY, loadSettings, activeSignatures, scanSources, mergeHitMaps,
+/* global SIGNATURES, SETTINGS_KEY, loadSettings, saveSettings, normalizeSettings, readSystemCpuPercent, readSystemMemory,
+   vtLookup, getApiKey, pickVtCandidates, describeVt, summarizeVtCache, getAllVtResults, classifyAttachError, readDebuggerSeries,
+   readNativeProcessInfo, delay, activeSignatures, scanSources, mergeHitMaps,
    summarize, emptyLayer1, isFetchableUrl, isThirdParty, LAYER1_LIMITS, analyzeSources, absorbAnalysis,
-   wasmToFindings, findingsToHitMap */
+   wasmToFindings, findingsToHitMap,
+   emptyLayer2, mergeDynamic, metricsToMap, processFromSeries, processFromNative, scoreLayer2,
+   emptyLayer3, classifyRequest, walletsInUrl, findWallets, addWallets, addFinding,
+   mergePageWebSockets, refreshLayer3, flaggedHosts, isCommonSafeHost, isPrivateHost, isIpHost,
+   sameSite, KIND_LABEL */
 // Layer 1 order matters: parser and WASM reader first, then the analyzer, then the scanner that uses them.
-importScripts("signatures.js", "acorn.js", "wasm_inspect.js", "static_analysis.js", "layer1.js", "settings.js");
-
-const SUSPICIOUS_PORTS = new Set([
-  3333, 3357, 4444, 4028, 5555, 5730, 7777, 8080, 8118, 8888,
-  9999, 14444, 14433, 45560, 45700
-]);
-const MINING_KEYWORDS = [
-  "xmr", "monero", "stratum", "cryptonight", "nanopool", "minexmr",
-  "supportxmr", "webmine", "coinimp", "crypto-loot", "cryptoloot",
-  "authedmine", "coinhive", "minero", "jsecoin", "webminepool", "hashvault"
-];
+importScripts("settings.js", "layer0_system.js", "layer1_signatures.js", "acorn.js", "wasm_inspect.js", "static_analysis.js", "layer1_static.js", "layer2_dynamic.js", "layer2_measure.js", "layer3_network.js", "layer4_intel.js");
 
 const tabStates = new Map(); // tabId -> state
+const diag = { startedAt: Date.now(), requestsSeen: 0, telemetryMessages: 0, lastTelemetryAt: null, lastRequestAt: null };
 
 // ---------- Persistent event log (backs the full-dashboard tab) ----------
 // tabStates is in-memory only and resets on navigation/SW restart, so
@@ -33,8 +37,7 @@ const tabStates = new Map(); // tabId -> state
 const EVENT_LOG_KEY = "jacktrap_eventLog";
 const EVENT_LOG_MAX = 300;
 
-// Serialized so concurrent callers (e.g. a suspicious_connection firing at
-// the same moment a vt_scan finishes) can't race: read-modify-write on the
+// Serialized so concurrent callers can't race: read-modify-write on the
 // same storage key from two calls at once would let the second overwrite
 // the first, silently dropping an entry.
 let logWriteTail = Promise.resolve();
@@ -61,6 +64,7 @@ function scoreTier(score) {
 
 // Logs a score-threshold crossing at most once per tier, per navigation.
 function maybeLogScoreTier(state) {
+  if (state.trusted) return;
   const tier = scoreTier(state.score);
   if (tier !== state.lastLoggedTier && (tier === "elevated" || tier === "high")) {
     addLogEntry({
@@ -80,11 +84,12 @@ function freshState(tabId) {
     url: null,
     startedAt: Date.now(),
     requestsByHost: {},        // host -> {count, ips:[], ports:[], types:[]}
-    suspiciousConnections: [], // {host, ip, port, reason}
+    suspiciousConnections: [], // {host, ip, port, reason, kind, severity} (from Layer 3 findings)
     telemetry: {
       wasmInstantiations: 0,
       workersCreated: 0,
       suspiciousWorkerNames: [],
+      suspiciousWasm: [],
       websockets: [],
       longTaskTotalMs: 0,
       longTaskEvents: 0,
@@ -93,7 +98,14 @@ function freshState(tabId) {
     score: 0,
     vt: { checked: false, malicious: 0, suspicious: 0, lastCheckedAt: null, flaggedIndicators: [] },
     layer1: emptyLayer1(),     // static JavaScript scan (see layer1.js)
+    layer2: emptyLayer2(),     // dynamic behavior of THIS tab (see layer2.js)
+    layer3: emptyLayer3(),     // network analysis (see layer3.js)
+    breakdown: { behavior: 0, network: 0, intel: 0, static: 0, dynamic: 0 }, // where the score comes from
+    measurements: [],          // one entry per "Measure this tab": { t, cpu, main, other }
+    history: [],               // one point every ~4 s: { t, score, lag, busy, workers, heapMb, cpu, l3 }
+    trusted: false,            // the user marked this site as trusted (not scored, not alerted)
     lastLoggedTier: "none",
+    badgeText: null,
     lastUpdated: Date.now()
   };
 }
@@ -111,147 +123,308 @@ function resetState(tabId, url) {
   return s;
 }
 
-function isSuspiciousHost(host) {
-  const h = (host || "").toLowerCase();
-  return MINING_KEYWORDS.some(k => h.includes(k));
-}
-
 // ---------- Scoring ----------
 function computeScore(state) {
-  let score = 0;
   const t = state.telemetry;
+  const parts = { behavior: 0, network: 0, intel: 0, static: 0, dynamic: 0 };
 
-  if (t.wasmInstantiations > 0) score += Math.min(25, 10 + t.wasmInstantiations * 3);
-  if (t.workersCreated > 2) score += 10;
-  if (t.suspiciousWorkerNames.length > 0) score += 30;
+  // page behavior seen from inside the page
+  if (t.wasmInstantiations > 0) parts.behavior += Math.min(25, 10 + t.wasmInstantiations * 3);
+  if (t.workersCreated > 2) parts.behavior += 10;
+  if (t.suspiciousWorkerNames.length > 0) parts.behavior += 30;
+  if ((t.suspiciousWasm || []).length > 0) parts.behavior += 30;
 
-  const suspiciousWs = t.websockets.filter(w => w.suspicious);
-  score += Math.min(30, suspiciousWs.length * 30);
-
-  if (t.longTaskTotalMs > 6000) score += 25;
-  else if (t.longTaskTotalMs > 3000) score += 15;
-  else if (t.longTaskTotalMs > 1000) score += 5;
+  if (t.longTaskTotalMs > 6000) parts.behavior += 25;
+  else if (t.longTaskTotalMs > 3000) parts.behavior += 15;
+  else if (t.longTaskTotalMs > 1000) parts.behavior += 5;
 
   // Sustained JS heap growth across samples = possible hashing buffers churn
   const mem = t.memSamples;
   if (mem.length >= 4) {
-    const first = mem[0].used, last = mem[mem.length - 1].used;
-    const growth = last - first;
-    if (growth > 50 * 1024 * 1024) score += 15; // >50MB net growth while idle-ish
+    const growth = mem[mem.length - 1].used - mem[0].used;
+    if (growth > 50 * 1024 * 1024) parts.behavior += 15; // >50MB net growth while idle-ish
   }
 
-  score += Math.min(25, state.suspiciousConnections.length * 12);
+  // Layer 3: pools, Stratum, miner WebSockets, wallets, odd hosts/ports/files
+  parts.network = (state.layer3 && state.layer3.points) || 0;
 
-  // VirusTotal — an externally-verified malicious verdict is a strong,
+  // Layer 4: an externally-verified malicious verdict is a strong,
   // independently-confirmed signal, so it's weighted to push the score into
-  // the "high" tier on its own rather than just nudging it. A suspicious-only
-  // verdict (no malicious votes) is a smaller nudge.
+  // the "high" tier on its own. A suspicious-only verdict is a smaller nudge.
   if (state.vt) {
-    if (state.vt.malicious > 0) score += 70;
-    else if (state.vt.suspicious > 0) score += 25;
+    if (state.vt.malicious > 0) parts.intel = 70;
+    else if (state.vt.suspicious > 0) parts.intel = 25;
   }
 
-  // Layer 1: static scan of the page's scripts. How points are earned is
-  // explained in layer1.js (layer1Points).
-  if (state.layer1) score += state.layer1.points || 0;
+  // Layer 1: static scan of the page's scripts (see layer1Points).
+  parts.static = (state.layer1 && state.layer1.points) || 0;
+  // Layer 2: dynamic behavior of this tab (see scoreLayer2).
+  parts.dynamic = (state.layer2 && state.layer2.points) || 0;
 
-  state.score = Math.max(0, Math.min(100, Math.round(score)));
+  state.breakdown = parts;
+  const total = parts.behavior + parts.network + parts.intel + parts.static + parts.dynamic;
+  state.score = state.trusted ? 0 : Math.max(0, Math.min(100, Math.round(total)));
   return state.score;
+}
+
+// Settings are kept in memory so scoring never has to wait for storage.
+let settingsCache = normalizeSettings(null);
+loadSettings().then((v) => { settingsCache = v; });
+function isTrustedHost(host) {
+  const h = String(host || "").toLowerCase();
+  return !!h && settingsCache.trustedHosts.some((t) => h === t || h.endsWith("." + t));
 }
 
 function updateBadge(tabId, state) {
   const score = state.score;
   let text = "", color = "#4CAF50";
-  if (score >= 60) { text = "!!"; color = "#D32F2F"; }
+  if (state.trusted) { text = "✓"; color = "#17754A"; }
+  else if (score >= 60) { text = "!!"; color = "#D32F2F"; }
   else if (score >= 30) { text = "!"; color = "#F9A825"; }
   else if (score > 0) { text = "·"; color = "#4CAF50"; }
+  if (state.badgeText === text) return; // nothing changed: skip two extension API calls
+  state.badgeText = text;
   try {
     chrome.action.setBadgeText({ tabId, text });
     chrome.action.setBadgeBackgroundColor({ tabId, color });
   } catch (e) {}
 }
 
-// ---------- Network artifact collection ----------
-chrome.webRequest.onCompleted.addListener(
-  (details) => {
-    if (details.tabId < 0) return;
-    const state = getState(details.tabId);
-    let host, port;
-    try {
-      const u = new URL(details.url);
-      host = u.hostname;
-      port = u.port || (u.protocol === "https:" ? 443 : 80);
-    } catch (e) { return; }
+function recompute(tabId, state) {
+  state.trusted = isTrustedHost(state.hostname);
+  refreshLayer3(state.layer3);
+  computeScore(state);
+  maybeLogScoreTier(state);
+  updateBadge(tabId, state);
+}
 
-    if (/\.wasm(?:$|[?#])/i.test(details.url)) inspectWasmUrl(details.tabId, details.url).catch(() => {});
+// Pages can fire hundreds of requests while loading. Scoring after every single one
+// made pages feel slow, so updates are grouped: at most one per tab every 500 ms.
+const refreshTimers = new Map();
+function scheduleRefresh(tabId) {
+  if (refreshTimers.has(tabId)) return;
+  refreshTimers.set(tabId, setTimeout(() => {
+    refreshTimers.delete(tabId);
+    const state = tabStates.get(tabId);
+    if (state) recompute(tabId, state);
+  }, 500));
+}
 
-    if (!state.requestsByHost[host]) {
-      state.requestsByHost[host] = { count: 0, ips: [], ports: [], types: [] };
-    }
-    const rec = state.requestsByHost[host];
-    rec.count++;
-    if (details.ip && !rec.ips.includes(details.ip)) rec.ips.push(details.ip);
-    if (!rec.ports.includes(port)) rec.ports.push(port);
-    if (!rec.types.includes(details.type)) rec.types.push(details.type);
+// ===================================================================
+// Layer 3: network analysis
+// ===================================================================
+// Every request a tab makes is checked against layer3.js: mining pools, browser-miner
+// services, Stratum addresses, mining ports, miner file names, wallet addresses in URLs.
+// WebSocket traffic that page-hook.js saw (Stratum messages, miner logins) arrives with
+// the telemetry below. Each NEW finding is logged once.
 
-    const portHit = SUSPICIOUS_PORTS.has(Number(port));
-    const kwHit = isSuspiciousHost(host);
-    if ((portHit || kwHit) && !state.suspiciousConnections.some(c => c.host === host && c.port === port)) {
-      const reason = [portHit ? "known miner/stratum port" : null, kwHit ? "hostname matches mining keyword" : null]
-        .filter(Boolean).join(" + ");
-      state.suspiciousConnections.push({ host, ip: details.ip || null, port, reason });
-      addLogEntry({
-        tabId: details.tabId,
-        hostname: state.hostname,
-        type: "suspicious_connection",
-        detail: `${host}:${port} — ${reason}`
+const HARD_SEVERITY = new Set(["stratum_traffic", "miner_traffic", "pool_domain", "miner_service", "stratum_url"]);
+const AUTO_INTEL_KINDS = new Set(["pool_domain", "miner_service", "stratum_url", "stratum_traffic", "miner_traffic", "keyword_host", "mining_port", "ws_raw_ip"]);
+
+function onNewFinding(state, f) {
+  if (f.severity === "weak" || state.trusted) return;
+  if (f.host) {
+    if (state.suspiciousConnections.length < 30) {
+      const rec = state.requestsByHost[f.host];
+      state.suspiciousConnections.push({
+        host: f.host, ip: (rec && rec.ips[0]) || null, port: f.port,
+        reason: f.detail, kind: f.kind, severity: f.severity
       });
     }
+  }
+  addLogEntry({
+    tabId: state.tabId,
+    hostname: state.hostname,
+    type: "suspicious_connection",
+    severity: HARD_SEVERITY.has(f.kind) ? "critical" : "elevated",
+    detail: `${KIND_LABEL[f.kind] || f.kind}: ${f.detail}`
+  });
+  if (f.host && AUTO_INTEL_KINDS.has(f.kind)) autoIntel(state.tabId, f.host);
+}
 
-    state.lastUpdated = Date.now();
-    computeScore(state);
-    maybeLogScoreTier(state);
-    updateBadge(details.tabId, state);
-  },
-  { urls: ["<all_urls>"] }
-);
+function addFindings(state, list) {
+  for (const f of list) {
+    const added = addFinding(state.layer3, f);
+    if (added) onNewFinding(state, added);
+  }
+}
+
+function addWalletFindings(state, addresses, where) {
+  if (!addresses || !addresses.length) return;
+  for (const f of addWallets(state.layer3, addresses, where)) onNewFinding(state, f);
+}
+
+function onRequestStart(details) {
+  if (details.tabId < 0) return;
+  diag.requestsSeen++; diag.lastRequestAt = Date.now();
+  const state = getState(details.tabId);
+  let u;
+  try { u = new URL(details.url); } catch (e) { return; }
+  const host = u.hostname;
+  const port = Number(u.port) || (u.protocol === "https:" || u.protocol === "wss:" ? 443 : 80);
+
+  // Layer 1 tier 2: a downloaded .wasm file gets its instructions inspected.
+  if (/\.wasm(?:$|[?#])/i.test(details.url)) inspectWasmUrl(details.tabId, details.url).catch(() => {});
+
+  let rec = state.requestsByHost[host];
+  if (!rec && Object.keys(state.requestsByHost).length < 150) {
+    rec = state.requestsByHost[host] = { count: 0, ips: [], ports: [], types: [] };
+  }
+  if (rec) {
+    rec.count++;
+    if (!rec.ports.includes(port)) rec.ports.push(port);
+    if (!rec.types.includes(details.type)) rec.types.push(details.type);
+  }
+  state.layer3.requests++;
+
+  addFindings(state, classifyRequest(details, state.hostname));
+  if (u.search && u.search.length > 90) addWalletFindings(state, walletsInUrl(details.url), "a request address");
+
+  state.lastUpdated = Date.now();
+  scheduleRefresh(details.tabId);
+}
+
+// The IP address is only known once the server answers.
+function onResponseStarted(details) {
+  if (details.tabId < 0 || !details.ip) return;
+  const state = tabStates.get(details.tabId);
+  if (!state) return;
+  let host;
+  try { host = new URL(details.url).hostname; } catch (e) { return; }
+  const rec = state.requestsByHost[host];
+  if (!rec || rec.ips.includes(details.ip) || rec.ips.length >= 6) return;
+  rec.ips.push(details.ip);
+  state.suspiciousConnections.forEach((c) => { if (c.host === host && !c.ip) c.ip = details.ip; });
+}
+
+// WebSocket addresses use ws:// and wss://. Chrome accepts those patterns in the filter;
+// if a version refuses them, fall back to the plain pattern (page-hook.js still sees sockets).
+function listenToRequests() {
+  const attempts = [["<all_urls>", "ws://*/*", "wss://*/*"], ["<all_urls>"]];
+  for (const urls of attempts) {
+    try {
+      chrome.webRequest.onBeforeRequest.addListener(onRequestStart, { urls });
+      chrome.webRequest.onResponseStarted.addListener(onResponseStarted, { urls });
+      return;
+    } catch (e) {
+      try { chrome.webRequest.onBeforeRequest.removeListener(onRequestStart); } catch (e2) {}
+      try { chrome.webRequest.onResponseStarted.removeListener(onResponseStarted); } catch (e2) {}
+    }
+  }
+}
+listenToRequests();
 
 // Reset per-tab stats on each new top-level navigation so numbers reflect
 // the current page rather than accumulating across unrelated sites.
+// Only real web pages are tracked. JackTrap's own pages, chrome:// pages and the new-tab page are not.
+const isTrackableUrl = (url) => /^(https?|file):/i.test(String(url || ""));
+
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0) return;
+  if (!isTrackableUrl(details.url)) {
+    tabStates.delete(details.tabId);
+    try { chrome.action.setBadgeText({ tabId: details.tabId, text: "" }); } catch (e) { /* tab already gone */ }
+    return;
+  }
+  const old = refreshTimers.get(details.tabId);
+  if (old) { clearTimeout(old); refreshTimers.delete(details.tabId); }
   resetState(details.tabId, details.url);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStates.delete(tabId);
+  lastMeasureAt.delete(tabId);
+  autoIntelPending.delete(tabId);
+  const t = refreshTimers.get(tabId);
+  if (t) { clearTimeout(t); refreshTimers.delete(tabId); }
 });
+
+// One chart point per telemetry push (about every 4 s), newest 90 kept (about 6 minutes).
+function pushHistory(state) {
+  const l2 = state.layer2 || {};
+  const p = l2.page;
+  const proc = freshProcess(l2.process);
+  state.history.push({
+    t: Date.now(),
+    score: state.score,
+    lag: p && p.visible && p.loopSamples >= 5 ? Math.round(p.loopLagP95Ms) : null,
+    busy: p && p.visible && p.loopSamples >= 5 ? Math.round(p.busyPct) : null,
+    workers: p ? p.workersLive : null,
+    heapMb: p && p.heapUsed ? Math.round(p.heapUsed / 1048576) : null,
+    cpu: proc && proc.cpuPct != null ? Math.round(proc.cpuPct) : null,
+    l3: (state.layer3 && state.layer3.points) || 0
+  });
+  if (state.history.length > 90) state.history.shift();
+}
+
+// ---------- Layer 2: refresh helper ----------
+function refreshLayer2(tabId, state) {
+  const l2 = state.layer2;
+  Object.assign(l2, scoreLayer2(l2));
+  if (l2.level !== l2.lastLoggedLevel && l2.level === "heavy") {
+    addLogEntry({
+      tabId,
+      hostname: state.hostname,
+      type: "dynamic_behavior",
+      severity: "elevated",
+      detail: `Heavy dynamic behavior: ${l2.reasons.slice(0, 3).join("; ")}`
+    });
+  }
+  l2.lastLoggedLevel = l2.level;
+}
 
 // ---------- Telemetry from content script (page-hook signals) ----------
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg.type !== "string") return;
+
   if (msg.type === "TELEMETRY" && sender.tab) {
-    const state = getState(sender.tab.id);
-    const p = msg.payload;
-    state.telemetry.wasmInstantiations += p.wasmInstantiations || 0;
-    state.telemetry.workersCreated += p.workersCreated || 0;
-    (p.suspiciousWorkerNames || []).forEach(w => {
-      if (!state.telemetry.suspiciousWorkerNames.includes(w)) state.telemetry.suspiciousWorkerNames.push(w);
+    const tabId = sender.tab.id;
+    const state = getState(tabId);
+    const t = state.telemetry;
+    const p = msg.payload || {};
+    diag.telemetryMessages++; diag.lastTelemetryAt = Date.now();
+
+    // page-hook sends running TOTALS for these counters, so keep the highest value.
+    // (Adding them on every 4-second push would count the same worker again and again.)
+    t.wasmInstantiations = Math.max(t.wasmInstantiations, p.wasmInstantiations || 0);
+    t.workersCreated = Math.max(t.workersCreated, p.workersCreated || 0);
+    (p.suspiciousWorkerNames || []).forEach((w) => {
+      if (t.suspiciousWorkerNames.length < 10 && !t.suspiciousWorkerNames.includes(w)) t.suspiciousWorkerNames.push(w);
     });
-    (p.websockets || []).forEach(ws => {
-      if (!state.telemetry.websockets.some(x => x.url === ws.url)) state.telemetry.websockets.push(ws);
+    (p.suspiciousWasm || []).forEach((w) => {
+      if (t.suspiciousWasm.length < 5 && !t.suspiciousWasm.includes(w)) t.suspiciousWasm.push(w);
     });
-    state.telemetry.longTaskTotalMs += p.longTaskTotalMs || 0;
-    state.telemetry.longTaskEvents += p.longTasks || 0;
+    // these two are per-window amounts, so they ARE added up
+    t.longTaskTotalMs += p.longTaskTotalMs || 0;
+    t.longTaskEvents += p.longTasks || 0;
+
     if (p.memorySamples && p.memorySamples.length) {
-      state.telemetry.memSamples.push(...p.memorySamples);
-      if (state.telemetry.memSamples.length > 20) {
-        state.telemetry.memSamples = state.telemetry.memSamples.slice(-20);
-      }
+      const lastT = t.memSamples.length ? t.memSamples[t.memSamples.length - 1].t : 0;
+      const fresh = p.memorySamples.filter((m) => m && m.t > lastT);
+      if (fresh.length) t.memSamples = t.memSamples.concat(fresh).slice(-20);
+    }
+
+    // WebSockets: keep the latest copy (flags can turn on after the socket opened)
+    (p.websockets || []).forEach((ws) => {
+      const i = t.websockets.findIndex((x) => x.url === ws.url);
+      if (i >= 0) t.websockets[i] = ws;
+      else if (t.websockets.length < 50) t.websockets.push(ws);
+    });
+    // mergePageWebSockets adds the findings itself and returns the NEW ones, so each is logged once
+    for (const f of mergePageWebSockets(state.layer3, p.websockets, state.hostname)) onNewFinding(state, f);
+
+    // Layer 2: numbers measured inside the page
+    if (p.dynamic) {
+      mergeDynamic(state.layer2, p.dynamic);
+      refreshLayer2(tabId, state);
+    }
+
+    if (!state.hostname) {
+      ensureTabIdentity(state, tabId).then(() => scheduleRefresh(tabId));
     }
     state.lastUpdated = Date.now();
-    computeScore(state);
-    maybeLogScoreTier(state);
-    updateBadge(sender.tab.id, state);
+    recompute(tabId, state);
+    pushHistory(state);
     sendResponse({ ok: true });
     return true;
   }
@@ -273,29 +446,55 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true; // async
   }
 
-  //Handles manual measurement triggers from your popup interface
-  if (msg.type === "TRIGGER_PRECISE_BURST") {
-    triggerPreciseMeasurement(msg.tabId);
-    sendResponse({ ok: true });
-    return true;
+  // Layer 2: "Measure this tab" button in the popup (or a row in the dashboard).
+  // Measures exactly the tab it is given, nothing else.
+  if (msg.type === "LAYER2_MEASURE_NOW") {
+    measureNow(msg.tabId, msg.seconds).then(sendResponse);
+    return true; // async
   }
 
   if (msg.type === "GET_STATE") {
-    const tabId = msg.tabId;
-    const state = tabStates.get(tabId) || null;
-    sendResponse({ state });
+    sendResponse({ state: tabStates.get(msg.tabId) || null });
     return true;
   }
 
   // Broader, cross-tab view for the full dashboard tab: every tab currently
   // being tracked, not just the active one.
   if (msg.type === "GET_ALL_STATES") {
-    sendResponse({ states: Array.from(tabStates.values()) });
+    sendResponse({ states: Array.from(tabStates.values()).filter((s) => s.hostname) });
     return true;
   }
 
   if (msg.type === "GET_SYSTEM_USAGE") {
-    sendResponse({ usage: systemUsage });
+    sendResponse({ usage: systemUsage, history: systemHistory });
+    return true;
+  }
+
+  // The dashboard asks for a fresh whole-machine reading every few seconds while it is open
+  // (that is what draws its live CPU / memory chart). Light work only: no deep scans, no debugger.
+  if (msg.type === "SAMPLE_SYSTEM_NOW") {
+    sampleSystem(true).then(() => sendResponse({ usage: systemUsage, history: systemHistory }));
+    return true;
+  }
+
+  // "Trust this site": the site is not scored or alerted any more (Settings lists them).
+  if (msg.type === "TRUST_HOST") {
+    const host = String(msg.host || "").toLowerCase();
+    loadSettings().then((cur) => {
+      const set = new Set(cur.trustedHosts);
+      if (msg.trusted) set.add(host); else set.delete(host);
+      return saveSettings({ trustedHosts: [...set] });
+    }).then((next) => {
+      settingsCache = next;
+      for (const [id, st] of tabStates) recompute(id, st);
+      sendResponse({ ok: true, trustedHosts: next.trustedHosts });
+    });
+    return true;
+  }
+
+  // Health check for the dashboard: is every part of JackTrap actually working?
+  if (msg.type === "GET_DIAGNOSTICS") {
+    buildDiagnostics().then(sendResponse);
     return true;
   }
 
@@ -312,7 +511,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "GET_VT_RESULTS") {
-    getAllVtResults().then(results => sendResponse({ results }));
+    getAllVtResults().then((results) => sendResponse({ results }));
     return true; // async
   }
 
@@ -322,181 +521,100 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
-// ---------- VirusTotal client (signature-based reputation lookups) ----------
-const VT_BASE = "https://www.virustotal.com/api/v3";
-const VT_MIN_INTERVAL_MS = 16000; // public API: 4 req/min, stay under it
-let vtQueueTail = Promise.resolve();
+// ===================================================================
+// Layer 4: threat intelligence
+// ===================================================================
+// Two sources:
+//   1. Local list (layer3.js): known mining pools and browser-miner services. Instant, offline.
+//   2. VirusTotal: reputation of hosts and IPs. Needs the user's own API key.
+// VirusTotal's free key allows ~4 lookups a minute. To stay inside that:
+//   - well-known CDNs and big sites are skipped,
+//   - hosts that Layer 3 flagged are looked up FIRST (and automatically, if allowed),
+//   - results are cached for an hour, and cached answers cost nothing,
+//   - the wait between lookups happens only when a real request is about to go out.
 
-async function getApiKey() {
-  const { vtApiKey } = await chrome.storage.local.get("vtApiKey");
-  return vtApiKey || "";
-}
+// Recompute this tab's VirusTotal verdict from the shared cache (no API calls).
+async function recomputeVtVerdict(tabId) {
+  const state = tabStates.get(tabId);
+  if (!state) return;
+  const hosts = new Set([state.hostname, ...Object.keys(state.requestsByHost)].filter(Boolean));
+  const ips = new Set();
+  Object.values(state.requestsByHost).forEach((r) => r.ips.forEach((ip) => ips.add(ip)));
+  const keys = [...hosts].map((h) => `vtcache_domain_${h}`).concat([...ips].map((ip) => `vtcache_ip_${ip}`));
+  if (!keys.length) return;
 
-async function vtCacheGet(key) {
-  const store = await chrome.storage.local.get(key);
-  const entry = store[key];
-  if (entry && Date.now() - entry.ts < 60 * 60 * 1000) return entry.data;
-  return null;
-}
-async function vtCacheSet(key, data) {
-  await chrome.storage.local.set({ [key]: { ts: Date.now(), data } });
-}
-
-function vtQueue(fn) {
-  const run = vtQueueTail.then(async () => {
-    const result = await fn();
-    await new Promise(r => setTimeout(r, VT_MIN_INTERVAL_MS));
-    return result;
-  });
-  vtQueueTail = run.catch(() => {});
-  return run;
-}
-
-async function vtLookupDomain(domain) {
-  const cacheKey = `vtcache_domain_${domain}`;
-  const cached = await vtCacheGet(cacheKey);
-  if (cached) return cached;
-
-  const apiKey = await getApiKey();
-  if (!apiKey) return { error: "no_api_key" };
-
-  return vtQueue(async () => {
-    try {
-      const res = await fetch(`${VT_BASE}/domains/${encodeURIComponent(domain)}`, {
-        headers: { "x-apikey": apiKey }
-      });
-      if (res.status === 404) {
-        const result = { indicator: domain, notFound: true };
-        await vtCacheSet(cacheKey, result);
-        return result;
-      }
-      if (!res.ok) return { error: `http_${res.status}` };
-      const json = await res.json();
-      const stats = json?.data?.attributes?.last_analysis_stats || {};
-      const result = { indicator: domain, type: "domain", stats };
-      await vtCacheSet(cacheKey, result);
-      return result;
-    } catch (e) {
-      return { error: String(e) };
-    }
-  });
-}
-
-async function vtLookupIp(ip) {
-  const cacheKey = `vtcache_ip_${ip}`;
-  const cached = await vtCacheGet(cacheKey);
-  if (cached) return cached;
-
-  const apiKey = await getApiKey();
-  if (!apiKey) return { error: "no_api_key" };
-
-  return vtQueue(async () => {
-    try {
-      const res = await fetch(`${VT_BASE}/ip_addresses/${encodeURIComponent(ip)}`, {
-        headers: { "x-apikey": apiKey }
-      });
-      if (res.status === 404) {
-        const result = { indicator: ip, notFound: true };
-        await vtCacheSet(cacheKey, result);
-        return result;
-      }
-      if (!res.ok) return { error: `http_${res.status}` };
-      const json = await res.json();
-      const stats = json?.data?.attributes?.last_analysis_stats || {};
-      const result = { indicator: ip, type: "ip", stats };
-      await vtCacheSet(cacheKey, result);
-      return result;
-    } catch (e) {
-      return { error: String(e) };
-    }
-  });
+  const store = await chrome.storage.local.get(keys);
+  const sum = summarizeVtCache(Object.values(store), Date.now());
+  const mal = sum.malicious, sus = sum.suspicious;
+  const any = sum.any;
+  if (!any && !state.vt.checked) return;
+  state.vt = {
+    checked: true,
+    lastCheckedAt: Date.now(),
+    malicious: mal.length,
+    suspicious: sus.length,
+    flaggedIndicators: [...mal, ...sus]
+  };
+  recompute(tabId, state);
 }
 
 async function scanTabWithVirusTotal(tabId) {
   const state = tabStates.get(tabId);
   if (!state) return { error: "no_state" };
 
-  const hosts = Object.keys(state.requestsByHost);
-  // Prioritize the page's own host + any host flagged suspicious, cap at 5
-  // total lookups per scan click to respect VT's free-tier rate limit.
-  const suspiciousHosts = state.suspiciousConnections.map(c => c.host);
-  const prioritized = [...new Set([state.hostname, ...suspiciousHosts, ...hosts])].filter(Boolean).slice(0, 5);
-
-  const ips = new Set();
-  prioritized.forEach(h => (state.requestsByHost[h]?.ips || []).forEach(ip => ips.add(ip)));
-  const ipList = [...ips].slice(0, 3);
-
+  const { domains, ips } = pickVtCandidates(state);
   const domainResults = [];
-  for (const h of prioritized) {
-    domainResults.push(await vtLookupDomain(h));
+  for (const h of domains) {
+    const r = await vtLookup("domain", h);
+    domainResults.push(r);
+    if (r && (r.error === "rate_limited" || r.error === "bad_key" || r.error === "no_api_key")) break;
   }
   const ipResults = [];
-  for (const ip of ipList) {
-    ipResults.push(await vtLookupIp(ip));
+  if (!domainResults.some((r) => r && (r.error === "rate_limited" || r.error === "bad_key" || r.error === "no_api_key"))) {
+    for (const ip of ips) {
+      const r = await vtLookup("ip", ip);
+      ipResults.push(r);
+      if (r && (r.error === "rate_limited" || r.error === "bad_key")) break;
+    }
   }
 
-  const allResults = [...domainResults, ...ipResults];
-  const maliciousHits = allResults.filter(r => r?.stats && (r.stats.malicious || 0) > 0);
-  const suspiciousOnlyHits = allResults.filter(r => r?.stats && (r.stats.malicious || 0) === 0 && (r.stats.suspicious || 0) > 0);
-
-  state.vt = {
-    checked: true,
-    lastCheckedAt: Date.now(),
-    malicious: maliciousHits.length,
-    suspicious: suspiciousOnlyHits.length,
-    flaggedIndicators: [...maliciousHits, ...suspiciousOnlyHits].map(r => r.indicator)
-  };
-  computeScore(state);
-  maybeLogScoreTier(state);
-  updateBadge(tabId, state);
-
-  let severity = "clean";
-  let detail;
-  if (maliciousHits.length) {
-    severity = "critical";
-    detail = `VirusTotal flagged ${maliciousHits.length} indicator(s) as MALICIOUS: ${maliciousHits.map(f => f.indicator).join(", ")}`;
-  } else if (suspiciousOnlyHits.length) {
-    severity = "elevated";
-    detail = `VirusTotal flagged ${suspiciousOnlyHits.length} indicator(s) as suspicious: ${suspiciousOnlyHits.map(f => f.indicator).join(", ")}`;
-  } else {
-    detail = `VirusTotal scan completed — no malicious/suspicious indicators among ${allResults.length} checked`;
+  const good = [...domainResults, ...ipResults].filter((r) => r && !r.error);
+  if (good.length) {
+    await recomputeVtVerdict(tabId);
+    const { severity, detail } = describeVt(good);
+    addLogEntry({ tabId, hostname: state.hostname, type: "vt_scan", severity, detail });
   }
-
-  addLogEntry({
-    tabId,
-    hostname: state.hostname,
-    type: "vt_scan",
-    severity,
-    detail
-  });
-
   return { domainResults, ipResults };
 }
 
-// All checked domains/IPs live in the shared 1hr cache (vtcache_domain_*,
-// vtcache_ip_*) regardless of which tab triggered the lookup, so the
-// dashboard can show a full, cross-tab VirusTotal results table just by
-// reading that cache back — no extra API calls, no extra storage needed.
-async function getAllVtResults() {
+// Automatic lookups for hosts that Layer 3 just flagged. Only flagged hosts, at most
+// 3 waiting per tab, each host at most once every 5 minutes.
+const autoIntelSeen = new Map();   // host -> time of last lookup
+const autoIntelPending = new Map(); // tabId -> number waiting
+async function autoIntel(tabId, host) {
   try {
-    const all = await chrome.storage.local.get(null);
-    const results = [];
-    for (const [key, val] of Object.entries(all)) {
-      if ((key.startsWith("vtcache_domain_") || key.startsWith("vtcache_ip_")) && val && val.data) {
-        results.push({ ...val.data, checkedAt: val.ts });
-      }
+    if (!host || isPrivateHost(host)) return;
+    const settings = await loadSettings();
+    if (!settings.autoIntel) return;
+    if (!(await getApiKey())) return;
+    const last = autoIntelSeen.get(host);
+    if (last && Date.now() - last < 5 * 60 * 1000) return;
+    if ((autoIntelPending.get(tabId) || 0) >= 3) return;
+    autoIntelSeen.set(host, Date.now());
+    autoIntelPending.set(tabId, (autoIntelPending.get(tabId) || 0) + 1);
+    let result;
+    try {
+      result = await vtLookup(isIpHost(host) ? "ip" : "domain", host);
+    } finally {
+      autoIntelPending.set(tabId, Math.max(0, (autoIntelPending.get(tabId) || 1) - 1));
     }
-    results.sort((a, b) => {
-      const am = a.stats?.malicious || 0, bm = b.stats?.malicious || 0;
-      if (bm !== am) return bm - am;
-      const as = a.stats?.suspicious || 0, bs = b.stats?.suspicious || 0;
-      if (bs !== as) return bs - as;
-      return (a.indicator || "").localeCompare(b.indicator || "");
-    });
-    return results;
-  } catch (e) {
-    return [];
-  }
+    if (!result || result.error || !tabStates.has(tabId)) return;
+    await recomputeVtVerdict(tabId);
+    const { severity, detail } = describeVt([result]);
+    if (severity !== "clean") {
+      addLogEntry({ tabId, hostname: tabStates.get(tabId).hostname, type: "vt_scan", severity, detail });
+    }
+  } catch (e) {}
 }
 
 // ---------- Layer 1: static JavaScript scanner ----------
@@ -505,8 +623,8 @@ async function getAllVtResults() {
 //   Step 1, always (tiny): scan the inline code and the file addresses.
 //   Step 2, only when the machine is busy or the user presses "Scan this page
 //           now": download the external script files and scan their text too.
-// That keeps the layer light, as the supervisor asked: cheap checks first,
-// heavier ones only when something looks busy.
+// That keeps the layer light: cheap checks first, heavier ones only when
+// something looks busy. Both steps also look for wallet addresses (Layer 3).
 
 function hostOfUrl(url) {
   try { return new URL(url).hostname; } catch (e) { return ""; }
@@ -608,6 +726,7 @@ async function runDeepScan(state, signatures, deep, manual) {
           l1.externalDone++;
           if (res.truncated) { l1.externalTruncated++; l1.features.tooLarge = (l1.features.tooLarge || 0) + 1; }
           sources.push({ label: chunk[j], kind: "external", text: res.text });
+          addWalletFindings(state, findWallets(res.text), "the script " + hostOfUrl(chunk[j]));
         }
       });
       const out = analyzeSources(sources, signatures, {
@@ -644,7 +763,7 @@ function finishLayer1(tabId, state) {
   const l1 = state.layer1;
   Object.assign(l1, summarize(l1.hitMap));
   l1.externalTotal = Object.keys(l1.urlsSeen).length;
-  computeScore(state);
+  recompute(tabId, state);
 
   if (l1.level !== l1.lastLoggedLevel && (l1.level === "strong" || l1.level === "possible")) {
     const names = l1.hits.filter((h) => h.weight >= 2).slice(0, 4).map((h) => h.keyword).join(", ");
@@ -657,8 +776,6 @@ function finishLayer1(tabId, state) {
     });
   }
   l1.lastLoggedLevel = l1.level;
-  maybeLogScoreTier(state);
-  updateBadge(tabId, state);
 }
 
 async function handleLayer1Data(tabId, msg, manual) {
@@ -668,8 +785,7 @@ async function handleLayer1Data(tabId, msg, manual) {
 
   if (!settings.layer1Enabled) {
     state.layer1 = Object.assign(emptyLayer1(), { disabled: true });
-    computeScore(state);
-    updateBadge(tabId, state);
+    recompute(tabId, state);
     return state.layer1;
   }
   if (!state.layer1 || state.layer1.disabled) state.layer1 = emptyLayer1();
@@ -681,6 +797,7 @@ async function handleLayer1Data(tabId, msg, manual) {
   (msg.inline || []).forEach((text) => {
     l1.inlineScanned++;
     sources.push({ label: `${frame}inline script ${l1.inlineScanned}`, kind: "inline", text });
+    addWalletFindings(state, findWallets(text), `inline script ${l1.inlineScanned}`);
   });
   (msg.urls || []).forEach((url) => {
     sources.push({ label: url, kind: "url", text: url }); // file names count too
@@ -765,57 +882,104 @@ async function maybeDeepScanActiveTab(settings, cpu) {
   finishLayer1(tab.id, state);
 }
 
+// ===================================================================
+// Layer 2: measuring ONE tab from outside (debugger)
+// ===================================================================
+// Performance.getMetrics, asked of a single tab, returns the CPU time of that tab's
+// renderer process, its main thread, its JS heap and Chrome's own count of worker
+// scopes. Chrome shows a "JackTrap started debugging this browser" bar while it is
+// attached, so this only happens (a) when you press "Measure this tab" / the
+// dashboard's Measure button, or (b) when "Precise per-tab measurement" is on and
+// the machine is busy. Never for all tabs at once.
+//
+// If chrome.processes exists (Chrome Dev channel + "processes" permission) it is used first.
+
+const measuring = new Set();
+const lastMeasureAt = new Map(); // tabId -> time (cool-down for automatic measuring)
+
+async function measureNow(tabId, seconds) {
+  const length = Math.min(15, Math.max(4, Number(seconds) || 8));
+  if (typeof tabId !== "number") return { ok: false, error: "no_tab" };
+  if (measuring.has(tabId)) return { ok: false, error: "busy" };
+
+  let tab;
+  try { tab = await chrome.tabs.get(tabId); } catch (e) { return { ok: false, error: "no_tab" }; }
+  if (!/^(https?|file):/i.test(tab.url || "")) return { ok: false, error: "restricted_page", detail: "Browser pages (chrome://, the Web Store, extension pages) can't be measured." };
+
+  measuring.add(tabId);
+  try {
+    const state = getState(tabId);
+    await ensureTabIdentity(state, tabId);
+    const cores = self.navigator.hardwareConcurrency || state.layer2.cores || null;
+
+    let proc = processFromNative(await readNativeProcessInfo(tabId), cores);
+    if (!proc) {
+      const series = await readDebuggerSeries(tabId, length);
+      proc = processFromSeries(series, cores);
+      if (!proc) return { ok: false, error: "no_metrics" };
+    }
+    state.layer2.process = proc;
+    state.measurements.push({ t: Date.now(), cpu: proc.cpuPct, main: proc.mainThreadPct, other: proc.otherThreadsPct });
+    if (state.measurements.length > 12) state.measurements.shift();
+    if (cores) state.layer2.cores = cores;
+    lastMeasureAt.set(tabId, Date.now());
+    refreshLayer2(tabId, state);
+    recompute(tabId, state);
+    return { ok: true, process: proc };
+  } catch (e) {
+    const text = String((e && e.message) || e);
+    if (text === "no_permission") return { ok: false, error: "no_permission" };
+    return { ok: false, error: classifyAttachError(text), detail: text };
+  } finally {
+    measuring.delete(tabId);
+  }
+}
+
+// Called by the periodic check: if the machine is busy and precise mode is on,
+// measure the tab the user is looking at (one short burst, never all tabs, and
+// not more than once every 5 minutes per tab).
+async function maybeMeasureActiveTab(settings, cpu) {
+  if (!settings.layer2Precise || !chrome.debugger) return;
+  if (cpu < Math.max(60, settings.deepScanCpu)) return;
+  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  if (!tab || tab.id == null || !/^https?:/.test(tab.url || "")) return;
+  const last = lastMeasureAt.get(tab.id);
+  if (last && Date.now() - last < 5 * 60 * 1000) return;
+  await measureNow(tab.id, 8);
+}
+
 // ---------- System-wide CPU & memory (chrome.system.cpu / chrome.system.memory) ----------
-// These work on any normal install of Chrome (stable channel, no flags, no
-// Canary needed) — that part isn't restricted. What IS restricted, on every
-// channel, is *per-tab / per-process* CPU and RAM: that's chrome.processes,
-// and Chrome only grants it to extensions force-installed by enterprise
-// policy. A normal "Load unpacked" or Web Store install can't get it,
-// regardless of channel. So what's below is whole-machine, not per-tab —
-// useful as a correlation signal (does a spike here line up with a spike
-// in one tab's WASM/Worker/long-task numbers?), not as attribution on its
-// own.
+// Whole-machine numbers (Layer 0). They work on any normal Chrome install, but they
+// say nothing about which tab is responsible: per-tab numbers come from Layer 2 above.
+// Use them as a hint: does a spike here line up with one tab's workers, event loop
+// delay or measured process CPU?
 let systemUsage = { cpuPercent: null, memUsedBytes: null, memTotalBytes: null, ts: null };
+const systemHistory = []; // { t, cpu, mem } for the dashboard's live chart
 const SYSTEM_CPU_LOG_THRESHOLD = 85; // percent
 let systemCpuWasHigh = false;
 const SAMPLE_ALARM = "jacktrap_system_sample";
 
-async function snapshotCpu() {
-  const info = await chrome.system.cpu.getInfo();
-  return info.processors.map((p) => ({ idle: p.usage.idle, total: p.usage.total }));
-}
-
-// Two snapshots one second apart. Taking both inside one call means the
-// reading still works after the service worker went to sleep between checks.
-async function readSystemCpuPercent() {
-  const a = await snapshotCpu();
-  await new Promise((r) => setTimeout(r, 1000));
-  const b = await snapshotCpu();
-  let used = 0, total = 0;
-  b.forEach((p, i) => {
-    const dTotal = p.total - a[i].total;
-    const dIdle = p.idle - a[i].idle;
-    if (dTotal > 0) { used += dTotal - dIdle; total += dTotal; }
-  });
-  return total > 0 ? Math.round((used / total) * 100) : null;
-}
-
-async function sampleSystem() {
+// seed = true: the worker has just woken up. Take a reading, but do not start any
+// heavier work (deep scans, debugger bursts). A sleeping worker wakes up often, and
+// each wake-up used to trigger them again.
+async function sampleSystem(seed) {
   try {
     if (chrome.system?.cpu) systemUsage.cpuPercent = await readSystemCpuPercent();
     if (chrome.system?.memory) {
-      const memInfo = await chrome.system.memory.getInfo();
-      systemUsage.memTotalBytes = memInfo.capacity;
-      systemUsage.memUsedBytes = memInfo.capacity - memInfo.availableCapacity;
+      const mem = await readSystemMemory();
+      systemUsage.memTotalBytes = mem.total;
+      systemUsage.memUsedBytes = mem.used;
     }
     systemUsage.ts = Date.now();
+    systemHistory.push({ t: systemUsage.ts, cpu: systemUsage.cpuPercent, mem: systemUsage.memUsedBytes });
+    if (systemHistory.length > 120) systemHistory.shift();
 
     if (systemUsage.cpuPercent != null) {
       const high = systemUsage.cpuPercent >= SYSTEM_CPU_LOG_THRESHOLD;
-      if (high && !systemCpuWasHigh) {
+      if (high && !systemCpuWasHigh && !seed) {
         // Best-effort correlation only: name whichever tracked tab currently
         // scores highest, since there's no way to attribute system CPU to a
-        // specific tab from an extension. Not a claim that tab caused it.
+        // specific tab from the machine-wide number. Not a claim that tab caused it.
         const top = [...tabStates.values()].sort((a, b) => (b.score || 0) - (a.score || 0))[0];
         const hint = top && top.score > 0
           ? ` Highest-scoring tracked tab right now: ${top.hostname || "unknown"} (score ${top.score}) — worth a look, not a confirmed cause.`
@@ -826,23 +990,44 @@ async function sampleSystem() {
           type: "system_cpu_high",
           detail: `System-wide CPU usage hit ${systemUsage.cpuPercent}%.${hint}`
         });
-
-        // 🔥 HOOK UP PRECISE PER-TAB BURST ON ACTIVE TAB WHEN SYSTEM LOAD SPIKES
-        chrome.tabs.query({ active: true, lastFocusedWindow: true }, (tabs) => {
-          if (tabs && tabs.length > 0) {
-            triggerPreciseMeasurement(tabs[0].id);
-          }
-        });
-
       }
       systemCpuWasHigh = high;
 
-      // Layer 1, step 2: the machine is busy, so read external scripts too.
-      await maybeDeepScanActiveTab(await loadSettings(), systemUsage.cpuPercent);
+      if (!seed) {
+        const settings = await loadSettings();
+        // Layer 1, step 2: the machine is busy, so read external scripts too.
+        await maybeDeepScanActiveTab(settings, systemUsage.cpuPercent);
+        // Layer 2, outside view: measure the active tab in one short burst.
+        await maybeMeasureActiveTab(settings, systemUsage.cpuPercent);
+      }
     }
   } catch (e) {
     // system.cpu / system.memory can be missing on some platforms; fail quiet
   }
+}
+
+async function buildDiagnostics() {
+  const settings = await loadSettings();
+  const alarm = await chrome.alarms.get(SAMPLE_ALARM);
+  const log = (await chrome.storage.local.get(EVENT_LOG_KEY))[EVENT_LOG_KEY] || [];
+  return {
+    version: chrome.runtime.getManifest().version,
+    workerStartedAt: diag.startedAt,
+    requestsSeen: diag.requestsSeen,
+    lastRequestAt: diag.lastRequestAt,
+    telemetryMessages: diag.telemetryMessages,
+    lastTelemetryAt: diag.lastTelemetryAt,
+    tabsTracked: [...tabStates.values()].filter((s) => s.hostname).length,
+    debuggerAvailable: !!chrome.debugger,
+    processesApi: !!chrome.processes,
+    systemCpuApi: !!(chrome.system && chrome.system.cpu),
+    vtKeySaved: !!(await getApiKey()),
+    alarmMinutes: alarm ? alarm.periodInMinutes : null,
+    lastSystemSampleAt: systemUsage.ts,
+    eventLogEntries: log.length,
+    eventLogMax: EVENT_LOG_MAX,
+    settings: { ...settings, customSignatures: settings.customSignatures.length }
+  };
 }
 
 // Create the alarm only when it is missing or its period changed. (Calling
@@ -856,11 +1041,12 @@ async function applySampleAlarm() {
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === SAMPLE_ALARM) sampleSystem();
+  if (alarm.name === SAMPLE_ALARM) sampleSystem(false);
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local" || !changes[SETTINGS_KEY]) return;
+  settingsCache = normalizeSettings(changes[SETTINGS_KEY].newValue);
   const before = (changes[SETTINGS_KEY].oldValue || {}).sampleMinutes;
   const after = (changes[SETTINGS_KEY].newValue || {}).sampleMinutes;
   if (before !== after) applySampleAlarm();
@@ -872,69 +1058,4 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 applySampleAlarm();
-sampleSystem(); // seed a first reading on worker startup
-
-
-//////Precise Per-Tab Debugger Burst Implementation
-// Tracking set to prevent running overlapping sessions on the same tab
-const activeMeasurements = new Set();
-
-async function triggerPreciseMeasurement(tabId) {
-  // Guard 1: Skip if this tab is already undergoing a measurement burst
-  if (activeMeasurements.has(tabId)) return;
-
-  // Guard 2: Verify user settings state
-  const settings = await loadSettings();
-  if (!settings.layer2Precise) {
-    console.log(`[JackTrap] Precise measurement skipped: setting is turned off.`);
-    return;
-  }
-
-  // Guard 3: Stop attachment if the target tab is an internal or restricted browser page
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab || !tab.url) return;
-    const restrictedSchemes = ['chrome:', 'chrome-extension:', 'edge:', 'about:', 'view-source:', 'https://google.com'];
-    if (restrictedSchemes.some(scheme => tab.url.startsWith(scheme))) {
-      console.log(`[JackTrap] Tab ${tabId} is a protected system page. Debugger blocked.`);
-      return;
-    }
-  } catch (e) {
-    return; // Tab closed or inaccessible
-  }
-
-  console.log(`[JackTrap] Initiating precise 8-second burst on tab: ${tabId}`);
-  activeMeasurements.add(tabId);
-
-  // Attach the Debugger Engine
-  chrome.debugger.attach({ tabId: tabId }, "1.3", () => {
-    // Handle attachment rejections gracefully (e.g., DevTools already open on tab)
-    if (chrome.runtime.lastError) {
-      console.warn(`[JackTrap] Attachment failed: ${chrome.runtime.lastError.message}`);
-      activeMeasurements.delete(tabId);
-      return;
-    }
-
-    // Enable Performance tracking metrics inside the tab's render sandbox
-    chrome.debugger.sendCommand({ tabId: tabId }, "Performance.enable", {}, () => {
-      
-      // Let the debugger collect profile insights for exactly 8 seconds, then self-detach
-      setTimeout(() => {
-        stopPreciseMeasurement(tabId);
-      }, 8000);
-
-    });
-  });
-}
-
-function stopPreciseMeasurement(tabId) {
-  if (!activeMeasurements.has(tabId)) return;
-
-  chrome.debugger.detach({ tabId: tabId }, () => {
-    if (chrome.runtime.lastError) {
-      console.log(`[JackTrap] Handled silent detach cleanup.`);
-    }
-    activeMeasurements.delete(tabId);
-    console.log(`[JackTrap] Precise burst finished and cleanly detached from tab: ${tabId}`);
-  });
-}
+sampleSystem(true); // seed a first reading on worker startup (no heavy work)

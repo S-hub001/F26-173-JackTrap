@@ -1,19 +1,17 @@
 {
   "name": "jacktrap",
-  "version": "1.1.0",
+  "version": "1.4.0",
   "private": true,
-  "description": "JackTrap - layered cryptojacking detection Chrome extension",
+  "description": "JackTrap: layered cryptojacking detection for Chrome (FYP).",
   "scripts": {
-    "test": "jest",
-    "lint": "eslint ."
-  },
-  "jest": {
-    "testPathIgnorePatterns": ["/node_modules/"]
+    "test": "node tests/run-all.js",
+    "lint": "eslint extension tests test-pages",
+    "demo": "node test-pages/server.js"
   },
   "devDependencies": {
+    "@eslint/js": "^9.0.0",
     "eslint": "^9.0.0",
-    "globals": "^15.0.0",
-    "jest": "^29.7.0",
-    "jest-environment-jsdom": "^29.7.0"
+    "jsdom": "^26.0.0",
+    "ws": "^8.18.0"
   }
 }
