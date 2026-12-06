@@ -29,12 +29,18 @@ jacktrap/
 │   ├── layer2_measure.js         Layer 2  debugger measurement of ONE tab (CPU, main thread, heap)
 │   ├── layer3_network.js         Layer 3  pools, Stratum, miner WebSockets, wallets, odd hosts/ports/files
 │   ├── layer4_intel.js           Layer 4  local blocklist + VirusTotal lookups, rate limit, cache
+│   ├── ioc.js                    IOC list  the database: loading, matching, scoring, the user's "ignore" list
+│   ├── ioc_monitor.js            IOC list  background glue: checks hosts, keeps state.ioc, answers the popup/dashboard
+│   ├── ioc-seed.json             IOC list  the bundled list (381 domains). Generated, do not edit by hand
+│   ├── ioc_ui.js / ioc.css       IOC list  popup layer + dashboard section (shared by both pages)
 │   │
 │   ├── popup.html/.css/.js       toolbar popup
 │   ├── dashboard.html/.css/.js   full-page live dashboard
 │   ├── charts.js / charts.css    small chart library used by dashboard + settings
 │   ├── options.html/.css/.js     settings page
 │   ├── theme.css                 shared colours, light/dark theme, buttons, chips, switches
+│   ├── cyber.css                 the cyber skin: colours, glow, light + dark themes (loaded last on every page)
+│   ├── theme.js                  the Auto / Light / Dark button in each page header (choice saved in localStorage)
 │   ├── export.js                 CSV / JSON builders for the Export panel
 │   └── icons/                    extension icon(s)
 │
@@ -42,9 +48,12 @@ jacktrap/
 │   ├── server.js                 serves http://localhost:8000 and a fake pool on ws://localhost:8892
 │   ├── index.html                demo menu
 │   ├── dynamic-demo.html         guided tour that changes CPU/worker load every 30 s
-│   └── miner-simulation.html     lights up all layers with inert miner-like behaviour
+│   ├── miner-simulation.html     lights up all layers with inert miner-like behaviour
+│   └── ioc-demo.html             asks for a test address from the IOC list (it can never load)
 │
 ├── tests/                      automated tests (run with `npm test`)
+│   ├── ioc.test.js, ioc-monitor.test.js, ioc-ui.smoke.js   IOC list: database, background, popup + dashboard
+│   ├── theme.smoke.js                                      theme button and skin links
 │   ├── run-all.js                runs every test file and prints a summary
 │   ├── layer2/3/4.test.js, export.test.js, pagehook.test.js, charts.test.js
 │   ├── background.harness.js, pool-simulation.test.js, ui.smoke.js, options.smoke.js
@@ -104,6 +113,16 @@ Reads page JavaScript **without running it**, in three tiers so it stays light:
 - A malicious hit pushes that tab's score into the high range.
 - The API key stays in this browser only and is never synced or exported.
 
+### IOC list – local mining database (`ioc.js`, `ioc_monitor.js`, `ioc-seed.json`, `ioc_ui.js`, `ioc.css`)
+- A bundled list of 381 domains already known for browser mining (browser-miner services, pools, listed hosts). Every new request host, WebSocket host, script address and server IP is looked up in it: one Map lookup, offline, no VirusTotal calls.
+- Sub-domains match (`ws1.coinhive.com` matches `coinhive.com`); look-alikes (`notcoinhive.com`) do not.
+- **Points** (own part of the score, ceiling 70): browser-miner service 60, pool or listed host 35, a little more for extra hits. Hosts that **Layer 3 already scores** are still shown but add no points, so nothing is counted twice.
+- Visiting a pool's own website (or a pool sub-site talking to itself) is never flagged. Trusted sites are not scored.
+- **Popup:** its own layer in the rail with the hits (category, how it was seen, points), the list size and date, a **Check a host** box, and **Not mining? Ignore this host**.
+- **Dashboard:** an *IOC list* section (tiles, hits-by-category donut, what the list contains, filterable hits table, host check, your ignore list with undo), an IOC pill in each tab's layer strip, an *IOC list* part in the score breakdown, and an *IOC list* event filter.
+- Your ignore list is kept in `chrome.storage.local`. Optional online lists can be added later in `IOC_FEEDS` (empty on purpose: check each list's licence first).
+- Updating the list: regenerate `ioc-seed.json` (the `build_ioc.py` script of the IOC work folder), copy it into `extension/`, run `npm test`, reload the extension.
+
 ### Popup (`popup.*`)
 - Verdict word (low / elevated / high), score, and a bar showing where the score came from.
 - One expandable row per layer with its details (hits, snippets, workers, CPU, findings, VirusTotal results).
@@ -149,8 +168,9 @@ Chrome 111 or newer. For local `file://` pages, turn on "Allow access to file UR
 npm run demo         # http://localhost:8000 and a FAKE pool on ws://localhost:8892
 ```
 1. Open `http://localhost:8000/dynamic-demo.html` and press **Start guided tour**. Every 30 s it changes the load; when it says "measure now", press **Measure this tab** and compare with the highlighted row.
-2. Open `http://localhost:8000/miner-simulation.html`, press **Run everything**, then open the dashboard. Layers 1, 2 and 3 light up and the score reaches 100. Nothing is mined.
-3. Dashboard → Export to save the evidence.
+2. Open `http://localhost:8000/ioc-demo.html`: the popup's **IOC · Local mining list** layer turns red (+60) without anything being mined or loaded. Try **Ignore this host**.
+3. Open `http://localhost:8000/miner-simulation.html`, press **Run everything**, then open the dashboard. Layers 1, 2 and 3 light up and the score reaches 100. Nothing is mined.
+4. Dashboard → Export to save the evidence.
 
 ## 6. Tests and lint
 
@@ -164,6 +184,7 @@ Layer 1 deep-analysis tests: `tests/static_analysis.test.js` and `tests/wasm_ins
 
 - Chrome gives extensions no per-tab GPU % and no thread count; workers and GPU-context counts are the closest signals.
 - Per-tab CPU comes from the tab's renderer process. Tabs of one site can share it, and a miner inside a cross-site iframe runs in another process and is not covered.
+- The IOC list is a snapshot: old lists go stale and some entries are dead domains. A miss is not proof a host is safe, and a hit is strong evidence, not proof. Its freshness/DNS status columns are not used by the extension yet.
 - Host, port and domain lists are hints. Static scanning misses code that hides its words. Wallet detection is Monero only.
 - A normal extension cannot read OS processes; going further needs a native app.
 
@@ -171,6 +192,8 @@ Layer 1 deep-analysis tests: `tests/static_analysis.test.js` and `tests/wasm_ins
 
 - **1.2.0 → 1.3.0:** Layer 2 per tab, Layer 3 network analysis, Layer 4 intel, export, speed fixes.
 - **1.3.0 → 1.4.0:** layer-named files, charts everywhere, score breakdown and history, health check, trusted sites, demo pages with a fake Stratum pool, shared theme, ESLint, test suite.
+- **IOC list (added on top of 1.4.0):** local mining database, popup layer, dashboard section, ignore list, tests, demo page. No existing layer was changed; `background.js` gained a few one-line hooks.
+- **Cyber skin:** new colours, glow and per-layer hues, Light / Dark / Auto theme button on every page (`cyber.css`, `theme.js`). Look only; no feature changed.
 - **Layer 1 static analysis v2 (FYP-1):** AST analysis, eval/Blob payload decoding, obfuscation detection, WebAssembly inspection, iframe scanning, 5-minute watch window.
 
 ## 9. Team

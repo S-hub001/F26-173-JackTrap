@@ -7,6 +7,9 @@
   <link rel="stylesheet" href="theme.css" />
   <link rel="stylesheet" href="charts.css" />
   <link rel="stylesheet" href="dashboard.css" />
+  <link rel="stylesheet" href="ioc.css" />
+  <link rel="stylesheet" href="cyber.css" />
+  <script src="theme.js"></script>
 </head>
 <body>
   <header class="bar">
@@ -25,6 +28,7 @@
     <a href="#selected">Selected tab</a>
     <a href="#tabs">All tabs</a>
     <a href="#network">Network</a>
+    <a href="#ioc">IOC list</a>
     <a href="#intel">Threat intel</a>
     <a href="#system">System</a>
     <a href="#events">Events</a>
@@ -135,6 +139,63 @@
       </div>
     </section>
 
+    <!-- ================= IOC list ================= -->
+    <section id="ioc">
+      <div class="card">
+        <div class="card-head"><h2>IOC · Local mining list</h2><span class="muted small" id="iocNote">hosts and addresses already known for browser mining</span></div>
+        <p class="hint">Every host a tab contacts is checked against a built-in list of known mining domains. It is offline, instant and uses no VirusTotal calls. Visiting a pool’s own website is never flagged.</p>
+
+        <div class="ioc-kpis">
+          <div class="card kpi"><p class="kpi-label">Domains in the list</p><p class="kpi-num" id="iocKpiDomains">—</p><p class="muted small" id="iocKpiDomainsSub">&nbsp;</p></div>
+          <div class="card kpi"><p class="kpi-label">Tabs with a hit</p><p class="kpi-num" id="iocKpiTabs">—</p><p class="muted small" id="iocKpiTabsSub">&nbsp;</p></div>
+          <div class="card kpi"><p class="kpi-label">Hits right now</p><p class="kpi-num" id="iocKpiHits">—</p><p class="muted small" id="iocKpiHitsSub">&nbsp;</p></div>
+          <div class="card kpi"><p class="kpi-label">Points on selected tab</p><p class="kpi-num" id="iocKpiPoints">—</p><p class="muted small" id="iocKpiPointsSub">&nbsp;</p></div>
+        </div>
+
+        <div class="grid two">
+          <div>
+            <h3 style="margin-top:0">Hits by category</h3>
+            <p class="hint">Click a slice to filter the table below.</p>
+            <div class="donut-row"><div id="iocDonut" class="donut"></div><div id="iocLegend" class="legend vertical"></div></div>
+          </div>
+          <div>
+            <h3 style="margin-top:0">What the list contains</h3>
+            <p class="hint">Number of domains per category.</p>
+            <div id="iocDb"></div>
+          </div>
+        </div>
+
+        <h3>Check a host</h3>
+        <p class="hint">Type a host name or address to see whether it is on the list. Nothing is sent anywhere.</p>
+        <div class="ioc-lookup">
+          <input class="ioc-input" id="iocLookupInput" type="text" placeholder="example.com" aria-label="Host name to check" spellcheck="false" autocomplete="off" />
+          <button class="btn" id="iocLookupBtn">Check</button>
+          <div id="iocLookupResult" aria-live="polite"></div>
+        </div>
+
+        <div class="card-head" style="margin-top:18px">
+          <h3 style="margin:0">Hits</h3>
+          <div class="filters" id="iocFilters" role="group" aria-label="Filter hits">
+            <button class="chipbtn active" data-ioc-filter="all">All</button>
+            <button class="chipbtn" data-ioc-filter="browser-miner">Browser miner</button>
+            <button class="chipbtn" data-ioc-filter="pool">Pool</button>
+            <button class="chipbtn" data-ioc-filter="listed">Listed</button>
+          </div>
+          <label class="check"><input type="checkbox" id="iocAllTabs" checked /> show all tabs</label>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Category</th><th>Listed as</th><th>Contacted</th><th>How</th><th>Points</th><th>Seen on</th><th></th></tr></thead>
+            <tbody id="iocBody"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+          </table>
+        </div>
+
+        <h3>Ignored by you</h3>
+        <p class="hint">Hosts you said are not mining. They never count, on any tab. Click ✕ to count one again.</p>
+        <div class="ioc-allow-list" id="iocAllow"></div>
+      </div>
+    </section>
+
     <!-- ================= Threat intel ================= -->
     <section id="intel">
       <div class="card">
@@ -164,6 +225,7 @@
             <button class="chipbtn" data-filter="score_threshold">Score</button>
             <button class="chipbtn" data-filter="static_scan">Static</button>
             <button class="chipbtn" data-filter="dynamic_behavior">Dynamic</button>
+            <button class="chipbtn" data-filter="ioc_match">IOC list</button>
             <button class="chipbtn" data-filter="vt_scan">VirusTotal</button>
             <button class="chipbtn" data-filter="system_cpu_high">System</button>
           </div>
@@ -202,6 +264,7 @@
   </main>
 
   <script src="layer3_network.js"></script>
+  <script src="ioc_ui.js"></script>
   <script src="export.js"></script>
   <script src="charts.js"></script>
   <script src="dashboard.js"></script>

@@ -1,0 +1,192 @@
+/* JackTrap "cyber" skin: colours, glow and light/dark themes for the popup, dashboard and settings.
+   Loaded AFTER theme.css and the page's own CSS, so it only re-colours; layout and features are untouched.
+   Themes: the system setting by default, or forced by theme.js (the sun/moon button) with
+   <html data-theme="light"> or <html data-theme="dark">. */
+
+/* ---------- 1. colour tokens (same names as theme.css, new values + a few extra) ---------- */
+:root {
+  color-scheme: light;
+  --paper: #EAF0F7; --card: #FFFFFF; --line: #CBD8E6; --ink: #0A1A2F; --muted: #506580;
+  --brand: #0B1E3A; --on-brand: #EAF6FF; --on-brand-muted: #8FB4D4;
+  --accent: #0E7490; --accent-bg: #D7F1F8; --accent2: #6D28D9;
+  --btn-bg: #0B1E3A; --btn-fg: #EAF6FF; --btn-grad: linear-gradient(135deg, #0B1E3A, #0E5A7E);
+  --ok: #047857; --ok-bg: #D8F5E8; --watch: #92400E; --watch-bg: #FFF1CC; --watch-fill: #F59E0B;
+  --alert: #BE123C; --alert-bg: #FFE0E7; --idle: #7B8FA8;
+  --glow: rgba(14, 116, 144, .28); --glow-soft: rgba(14, 116, 144, .10);
+  --grid: rgba(14, 116, 144, .07); --grid-hdr: rgba(140, 210, 255, .09);
+  --hdr-a: #0B1E3A; --hdr-b: #0F3B66; --hdr-c: #0E5A7E;
+  --card-shadow: 0 1px 2px rgba(10, 26, 47, .06), 0 10px 26px -16px rgba(10, 26, 47, .28);
+  --h0: #2563EB; --h1: #0E7490; --h2: #6D28D9; --h3: #4338CA; --h4: #BE185D; --h5: #0369A1;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --paper: #060A12; --card: #0C1322; --line: #1A2842; --ink: #E4F0FF; --muted: #8CA3C4;
+    --brand: #040810; --on-brand: #E4F0FF; --on-brand-muted: #7FA0C8;
+    --accent: #22D3EE; --accent-bg: #0F2F3F; --accent2: #A78BFA;
+    --btn-bg: #22D3EE; --btn-fg: #041018; --btn-grad: linear-gradient(135deg, #22D3EE, #A78BFA);
+    --ok: #34D399; --ok-bg: #0B2A22; --watch: #FBBF24; --watch-bg: #33280A; --watch-fill: #F59E0B;
+    --alert: #FF5C7A; --alert-bg: #3A0F1B; --idle: #5C7394;
+    --glow: rgba(34, 211, 238, .38); --glow-soft: rgba(34, 211, 238, .10);
+    --grid: rgba(34, 211, 238, .045); --grid-hdr: rgba(34, 211, 238, .07);
+    --hdr-a: #050A14; --hdr-b: #0A1830; --hdr-c: #0B2A4A;
+    --card-shadow: 0 0 0 1px rgba(34, 211, 238, .04), 0 12px 30px -16px rgba(0, 0, 0, .85);
+    --h0: #60A5FA; --h1: #22D3EE; --h2: #A78BFA; --h3: #818CF8; --h4: #F472B6; --h5: #38BDF8;
+  }
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --paper: #EAF0F7; --card: #FFFFFF; --line: #CBD8E6; --ink: #0A1A2F; --muted: #506580;
+  --brand: #0B1E3A; --on-brand: #EAF6FF; --on-brand-muted: #8FB4D4;
+  --accent: #0E7490; --accent-bg: #D7F1F8; --accent2: #6D28D9;
+  --btn-bg: #0B1E3A; --btn-fg: #EAF6FF; --btn-grad: linear-gradient(135deg, #0B1E3A, #0E5A7E);
+  --ok: #047857; --ok-bg: #D8F5E8; --watch: #92400E; --watch-bg: #FFF1CC; --watch-fill: #F59E0B;
+  --alert: #BE123C; --alert-bg: #FFE0E7; --idle: #7B8FA8;
+  --glow: rgba(14, 116, 144, .28); --glow-soft: rgba(14, 116, 144, .10);
+  --grid: rgba(14, 116, 144, .07); --grid-hdr: rgba(140, 210, 255, .09);
+  --hdr-a: #0B1E3A; --hdr-b: #0F3B66; --hdr-c: #0E5A7E;
+  --card-shadow: 0 1px 2px rgba(10, 26, 47, .06), 0 10px 26px -16px rgba(10, 26, 47, .28);
+  --h0: #2563EB; --h1: #0E7490; --h2: #6D28D9; --h3: #4338CA; --h4: #BE185D; --h5: #0369A1;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #060A12; --card: #0C1322; --line: #1A2842; --ink: #E4F0FF; --muted: #8CA3C4;
+  --brand: #040810; --on-brand: #E4F0FF; --on-brand-muted: #7FA0C8;
+  --accent: #22D3EE; --accent-bg: #0F2F3F; --accent2: #A78BFA;
+  --btn-bg: #22D3EE; --btn-fg: #041018; --btn-grad: linear-gradient(135deg, #22D3EE, #A78BFA);
+  --ok: #34D399; --ok-bg: #0B2A22; --watch: #FBBF24; --watch-bg: #33280A; --watch-fill: #F59E0B;
+  --alert: #FF5C7A; --alert-bg: #3A0F1B; --idle: #5C7394;
+  --glow: rgba(34, 211, 238, .38); --glow-soft: rgba(34, 211, 238, .10);
+  --grid: rgba(34, 211, 238, .045); --grid-hdr: rgba(34, 211, 238, .07);
+  --hdr-a: #050A14; --hdr-b: #0A1830; --hdr-c: #0B2A4A;
+  --card-shadow: 0 0 0 1px rgba(34, 211, 238, .04), 0 12px 30px -16px rgba(0, 0, 0, .85);
+  --h0: #60A5FA; --h1: #22D3EE; --h2: #A78BFA; --h3: #818CF8; --h4: #F472B6; --h5: #38BDF8;
+}
+
+/* ---------- 2. page background: a faint circuit grid with a glow in the corner ---------- */
+html { scrollbar-color: var(--line) transparent; scrollbar-width: thin; }
+body {
+  background-color: var(--paper);
+  background-image:
+    radial-gradient(520px 220px at 88% -40px, var(--glow-soft), transparent 70%),
+    linear-gradient(var(--grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+  background-size: auto, 26px 26px, 26px 26px;
+  background-attachment: fixed;
+}
+::selection { background: var(--accent); color: var(--btn-fg); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 4px var(--glow-soft); }
+
+/* ---------- 3. headers: deep gradient, grid lines and a glowing edge ---------- */
+.top, .bar {
+  background:
+    linear-gradient(90deg, var(--grid-hdr) 1px, transparent 1px) 0 0 / 22px 22px,
+    linear-gradient(var(--grid-hdr) 1px, transparent 1px) 0 0 / 22px 22px,
+    linear-gradient(120deg, var(--hdr-a), var(--hdr-b) 58%, var(--hdr-c));
+  box-shadow: 0 1px 0 var(--accent), 0 8px 26px -14px var(--glow);
+}
+.top h1, .bar h1 { letter-spacing: .08em; text-transform: uppercase; font-size: 15px; text-shadow: 0 0 14px var(--glow); }
+.top .logo, .bar .brand-logo, .bar .logo, .top img { filter: drop-shadow(0 0 6px var(--glow)); }
+.live i { box-shadow: 0 0 8px #34D399; }
+
+/* ---------- 4. cards: a gradient hairline on top, soft shadow, glow on hover ---------- */
+.card { position: relative; box-shadow: var(--card-shadow); transition: border-color .2s, box-shadow .2s; }
+.card::before {
+  content: ""; position: absolute; inset: 0 0 auto 0; height: 2px; pointer-events: none;
+  border-radius: var(--r-l) var(--r-l) 0 0; background: linear-gradient(90deg, var(--accent), var(--accent2) 60%, transparent);
+}
+.card:hover { border-color: var(--accent); box-shadow: var(--card-shadow), 0 0 22px -10px var(--glow); }
+h2::before {
+  content: ""; display: inline-block; width: 3px; height: .85em; margin-right: 8px; vertical-align: -1px;
+  border-radius: 2px; background: linear-gradient(var(--accent), var(--accent2));
+}
+.sel-title h2::before { content: none; }
+
+/* dashboard tiles: each one gets its own hue */
+.kpis > .kpi:nth-child(1), .ioc-kpis > .kpi:nth-child(1) { --hue: var(--h0); }
+.kpis > .kpi:nth-child(2), .ioc-kpis > .kpi:nth-child(2) { --hue: var(--h1); }
+.kpis > .kpi:nth-child(3), .ioc-kpis > .kpi:nth-child(3) { --hue: var(--h2); }
+.kpis > .kpi:nth-child(4), .ioc-kpis > .kpi:nth-child(4) { --hue: var(--h4); }
+.kpis > .kpi:nth-child(5) { --hue: var(--h5); }
+.kpi::before { background: linear-gradient(90deg, var(--hue, var(--accent)), transparent); }
+.kpi-label { font-family: var(--mono); letter-spacing: .07em; color: var(--hue, var(--muted)); }
+.kpi-num { font-family: var(--mono); text-shadow: 0 0 18px var(--glow-soft); }
+
+/* ---------- 5. small caps labels in a terminal font ---------- */
+th, .sub-title, .mini-title, .layer-pill b { font-family: var(--mono); letter-spacing: .06em; }
+.sub-title { text-transform: uppercase; font-size: 11px; color: var(--accent); }
+.mini-title { text-transform: uppercase; font-size: 10.5px; }
+.host, .host-cell, .kw, .url, .ioc-host { font-family: var(--mono); }
+.kw { border: 1px solid var(--line); background: var(--accent-bg); }
+
+/* ---------- 6. buttons, chips, switches ---------- */
+.btn { transition: border-color .15s, box-shadow .15s, transform .08s, filter .15s; }
+.btn:hover:not(:disabled) { border-color: var(--accent); box-shadow: 0 0 14px -4px var(--glow); }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn.primary { background: var(--btn-grad); border-color: transparent; color: var(--btn-fg); box-shadow: 0 6px 18px -10px var(--glow); }
+.btn.onbrand { backdrop-filter: blur(2px); }
+.chip, .pill { border-color: currentColor; border-color: color-mix(in srgb, currentColor 35%, transparent); }
+.chip.alert, .pill.alert { box-shadow: 0 0 10px -3px var(--alert); }
+.chip.ok, .pill.ok { box-shadow: 0 0 10px -4px var(--ok); }
+.switch input:checked + span { background: linear-gradient(90deg, var(--accent), var(--accent2)); box-shadow: 0 0 10px -2px var(--glow); }
+.chipbtn.active { background: var(--btn-grad); color: var(--btn-fg); border-color: transparent; }
+.sev.possible { color: #1A1200; }
+.score-pill { box-shadow: 0 0 16px -2px var(--glow); font-family: var(--mono); }
+
+/* ---------- 7. popup: verdict, score and the layer rail ---------- */
+.verdict { border-bottom: 1px solid var(--line); box-shadow: inset 4px 0 0 var(--tier); }
+.verdict-word { text-shadow: 0 0 20px var(--tier-glow, transparent); }
+.verdict[data-tier="low"], .verdict[data-tier="elevated"], .verdict[data-tier="high"] { --tier-glow: var(--glow-soft); }
+.verdict[data-tier="high"] { --tier-glow: var(--alert); }
+.score { font-family: var(--mono); font-size: 15px; }
+.zonebar .z { box-shadow: 0 0 8px -2px currentColor; }
+.marker { box-shadow: 0 0 0 2px var(--tier-bg), 0 0 10px var(--glow); }
+.breakdown span { box-shadow: 0 0 8px -2px var(--glow); }
+.layers > .layer:nth-child(1), .layer-strip > .layer-pill:nth-child(1) { --hue: var(--h0); }
+.layers > .layer:nth-child(2), .layer-strip > .layer-pill:nth-child(2) { --hue: var(--h1); }
+.layers > .layer:nth-child(3), .layer-strip > .layer-pill:nth-child(3) { --hue: var(--h2); }
+.layers > .layer:nth-child(4), .layer-strip > .layer-pill:nth-child(4) { --hue: var(--h3); }
+.layers > .layer:nth-child(5), .layer-strip > .layer-pill:nth-child(5) { --hue: var(--h4); }
+.layers > .layer:nth-child(6), .layer-strip > .layer-pill:nth-child(6) { --hue: var(--h5); }
+.layer-title, .layer-pill b { color: var(--hue, var(--ink)); }
+.layer .node { box-shadow: 0 0 0 3px var(--paper), 0 0 10px -1px var(--node); }
+.layer[data-status="idle"] .node { box-shadow: 0 0 0 3px var(--paper); }
+.layer::before { background: linear-gradient(var(--line), var(--line)); }
+.layer-head:hover .layer-title { text-shadow: 0 0 12px var(--glow); }
+.layer-pill { box-shadow: var(--card-shadow); }
+.hit { border-top-color: var(--line); }
+.hit:hover { background: linear-gradient(90deg, var(--accent-bg), transparent); }
+.notice { box-shadow: var(--card-shadow); }
+.snippet { border-left: 2px solid var(--accent2); }
+
+/* ---------- 8. dashboard: nav, tables, bars, event log ---------- */
+.subnav { background: color-mix(in srgb, var(--card) 88%, transparent); backdrop-filter: blur(8px); }
+.subnav a { font-family: var(--mono); letter-spacing: .04em; border: 1px solid transparent; }
+.subnav a:hover, .subnav a.on { border-color: var(--accent); box-shadow: 0 0 14px -6px var(--glow); }
+tbody tr:hover td { background: var(--accent-bg); }
+th { border-bottom: 1px solid var(--accent); }
+.hbar-track { background: color-mix(in srgb, var(--line) 80%, transparent); }
+.hbar-fill { box-shadow: 0 0 8px -2px var(--glow); }
+.mini { background: color-mix(in srgb, var(--paper) 70%, var(--card)); }
+.log-row.critical { box-shadow: inset 3px 0 0 var(--alert); }
+.log-type { font-family: var(--mono); }
+.checks li { background: color-mix(in srgb, var(--card) 85%, transparent); }
+.chart-tip { border: 1px solid var(--accent); box-shadow: 0 8px 28px -10px var(--glow); }
+.toast { border: 1px solid var(--accent); box-shadow: 0 8px 28px -10px var(--glow); }
+
+/* ---------- 9. settings page ---------- */
+.side a { border: 1px solid transparent; }
+.side a:hover { border-color: var(--accent); box-shadow: 0 0 14px -6px var(--glow); }
+.tag { font-family: var(--mono); }
+input[type="text"], input[type="password"], select { transition: border-color .15s, box-shadow .15s; }
+input[type="text"]:focus, input[type="password"]:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--glow-soft); }
+
+/* ---------- 10. the theme button (added by theme.js) ---------- */
+.theme-toggle { display: inline-flex; align-items: center; justify-content: center; flex: none; cursor: pointer; }
+.theme-toggle svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.btn.theme-toggle { padding: 6px 9px; }
+.theme-toggle .mode-label { margin-left: 6px; font-size: 11px; font-family: var(--mono); letter-spacing: .05em; text-transform: uppercase; }
+
+@media (prefers-reduced-motion: reduce) {
+  .card, .btn, input, select { transition: none; }
+}

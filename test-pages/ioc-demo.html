@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>JackTrap IOC list demo</title>
+<style>body{font:15px/1.6 system-ui,"Segoe UI",sans-serif;max-width:720px;margin:36px auto;padding:0 18px;background:#F2F5F4;color:#16262B}code{background:#DDEFF1;padding:1px 6px;border-radius:4px}li{margin:6px 0}</style></head>
+<body>
+<h1>IOC list demo</h1>
+<p>This page mines nothing. It only <b>asks</b> for two addresses so the local IOC list reacts. Both requests fail on purpose (the <code>.invalid</code> ending can never exist), so no data goes anywhere.</p>
+<ul>
+  <li><code>example.invalid</code> is a test entry in the list (category: browser-miner). Expect <b>+60</b> from the IOC layer.</li>
+  <li><code>cdn.example.invalid</code> is the same entry again as a script address: it must not be counted twice.</li>
+  <li><code>2miners.com</code> is a real pool the list and Layer 3 both know. Expect a hit marked “Layer 3 already counted this host” (no extra IOC points).</li>
+</ul>
+<p>Open the JackTrap popup: the <b>IOC · Local mining list</b> layer should be red. Then try “Not mining? Ignore this host”, reload this page, and see that the hit is gone. Undo it in the dashboard (IOC list &gt; Ignored by you).</p>
+<script>
+  fetch("https://example.invalid/lib.js", { mode: "no-cors" }).catch(function () {});
+  fetch("https://2miners.com/", { mode: "no-cors" }).catch(function () {});
+  var s = document.createElement("script");
+  s.src = "https://cdn.example.invalid/x.js";
+  s.onerror = function () {};
+  document.head.appendChild(s);
+</script>
+</body></html>

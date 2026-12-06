@@ -76,7 +76,7 @@ function ensureSelection() {
 
 function selectTab(id, scroll) {
   selectedId = id; manualSelect = true;
-  renderSelected(); renderTabsTable(); renderScoreBars(); renderNetwork();
+  renderSelected(); renderTabsTable(); renderScoreBars(); renderNetwork(); renderIoc();
   if (scroll) $('selected').scrollIntoView({ behavior: 'smooth' });
 }
 
@@ -125,7 +125,7 @@ function renderScoreBars() {
 }
 
 // ---------- selected tab ----------
-const PART_COLORS = { static: C.accent, dynamic: C.watch, network: C.alert, intel: C.purple, behavior: C.blue };
+const PART_COLORS = { static: C.accent, dynamic: C.watch, network: C.alert, intel: C.purple, behavior: C.blue, ioc: '#D9528E' };
 
 function layerPill(code, name, text, status) {
   return h('div', { class: 'layer-pill', 'data-status': status }, h('b', null, code + ' · ' + name), h('span', null, text));
@@ -147,7 +147,7 @@ function layerStrip(s) {
       l3.level === 'flagged' ? 'alert' : l3.level === 'watch' ? 'watch' : 'ok'),
     layerPill('L4', 'Threat intel', vt.malicious > 0 ? 'Malicious' : local ? 'Known miner host' : vt.suspicious > 0 ? 'Suspicious' : vt.checked ? 'Clear' : 'Not checked',
       vt.malicious > 0 || local ? 'alert' : vt.suspicious > 0 ? 'watch' : vt.checked ? 'ok' : 'idle')
-  ];
+  ].concat(typeof IocUI !== 'undefined' ? [IocUI.layerPill(s, h)] : []); // IOC list (ioc_ui.js)
 }
 
 function renderSelected() {
@@ -179,7 +179,8 @@ function renderSelected() {
     { label: 'Network (L3)', value: b.network || 0, color: PART_COLORS.network, note: 'Pools, Stratum, miner traffic, wallets, odd hosts/ports' },
     { label: 'Threat intel (L4)', value: b.intel || 0, color: PART_COLORS.intel, note: 'VirusTotal verdict' },
     { label: 'Static scan (L1)', value: b.static || 0, color: PART_COLORS.static, note: 'Miner words in page scripts' },
-    { label: 'Dynamic (L2)', value: b.dynamic || 0, color: PART_COLORS.dynamic, note: 'Event loop delay, workers, measured CPU' }
+    { label: 'Dynamic (L2)', value: b.dynamic || 0, color: PART_COLORS.dynamic, note: 'Event loop delay, workers, measured CPU' },
+    { label: 'IOC list', value: b.ioc || 0, color: PART_COLORS.ioc, note: 'Known mining domains and addresses' }
   ];
   Charts.stackedBar($('breakdown'), s.trusted ? [] : parts, { empty: s.trusted ? 'This site is trusted, so it is not scored.' : 'Nothing has added to the score. This tab looks quiet.' });
   const sum = parts.reduce((n, p) => n + p.value, 0);
@@ -387,7 +388,7 @@ function renderSystem() {
 }
 
 // ---------- events ----------
-const LANES = { suspicious_connection: 'Network', score_threshold: 'Score', static_scan: 'Static', dynamic_behavior: 'Dynamic', vt_scan: 'VirusTotal', system_cpu_high: 'System' };
+const LANES = { suspicious_connection: 'Network', ioc_match: 'IOC list', score_threshold: 'Score', static_scan: 'Static', dynamic_behavior: 'Dynamic', vt_scan: 'VirusTotal', system_cpu_high: 'System' };
 function renderLog() {
   const items = data.log.filter((e) => logFilter === 'all' || e.type === logFilter);
   const dotColor = (e) => (e.severity === 'critical' ? C.alert : e.severity === 'elevated' ? C.watch : C.accent);
@@ -436,7 +437,13 @@ $('healthBtn').addEventListener('click', loadDiag);
 
 // ---------- loading ----------
 function renderAll() {
-  renderKpis(); renderTierDonut(); renderScoreBars(); renderSelected(); renderTabsTable(); renderNetwork(); renderIntel();
+  renderKpis(); renderTierDonut(); renderScoreBars(); renderSelected(); renderTabsTable(); renderNetwork(); renderIntel(); renderIoc();
+}
+
+// IOC list section (ioc_ui.js). The dashboard still works if that file is missing.
+function renderIoc() { if (typeof IocUI !== 'undefined') IocUI.renderDashboard(); }
+if (typeof IocUI !== 'undefined') {
+  IocUI.initDashboard({ h, Charts, C, ask, tabLabel, selectTab, reload: () => loadStates(), getStates: () => data.states, getSelectedId: () => selectedId });
 }
 async function loadStates() {
   const r = await ask('GET_ALL_STATES');
@@ -456,7 +463,8 @@ async function loadLog() { const r = await ask('GET_EVENT_LOG'); data.log = (r &
 async function loadVt() { const r = await ask('GET_VT_RESULTS'); data.vt = (r && r.results) || []; renderIntel(); }
 async function loadDiag() { data.diag = await ask('GET_DIAGNOSTICS'); renderHealth(); }
 
-function refreshAll() { return Promise.all([loadStates(), loadSystem(), loadLog(), loadVt(), loadDiag()]); }
+const loadIoc = () => (typeof IocUI !== 'undefined' ? IocUI.loadDashboardInfo() : null);
+function refreshAll() { return Promise.all([loadStates(), loadSystem(), loadLog(), loadVt(), loadDiag(), loadIoc()]); }
 $('refreshAllBtn').addEventListener('click', refreshAll);
 
 function updateLive() {
@@ -529,4 +537,5 @@ setInterval(loadSystem, 6000);
 setInterval(loadLog, 6000);
 setInterval(loadVt, 9000);
 setInterval(loadDiag, 15000);
+setInterval(loadIoc, 15000);
 setInterval(updateLive, 1000);

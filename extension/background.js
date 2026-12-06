@@ -6,6 +6,7 @@
 //   layer2_dynamic.js  per-tab behavior scoring (+ layer2_measure.js debugger, layer2_3_page_hook.js sensors)
 //   layer3_network.js  pools, Stratum, WebSocket miners, wallets, odd hosts/ports/files
 //   layer4_intel.js    local blocklist + VirusTotal
+//   ioc.js, ioc_monitor.js   local IOC database (known mining domains / IPs) checked against every host
 // NOTE (important limitation): a browser extension has NO API to enumerate
 // OS-level processes, per-process GPU use or thread counts. Per-tab numbers come
 // from two places:
@@ -22,9 +23,10 @@
    emptyLayer2, mergeDynamic, metricsToMap, processFromSeries, processFromNative, scoreLayer2,
    emptyLayer3, classifyRequest, walletsInUrl, findWallets, addWallets, addFinding,
    mergePageWebSockets, refreshLayer3, flaggedHosts, isCommonSafeHost, isPrivateHost, isIpHost,
-   sameSite, KIND_LABEL */
+   sameSite, KIND_LABEL,
+   emptyIocState, iocScore, checkIoc */
 // Layer 1 order matters: parser and WASM reader first, then the analyzer, then the scanner that uses them.
-importScripts("settings.js", "layer0_system.js", "layer1_signatures.js", "acorn.js", "wasm_inspect.js", "static_analysis.js", "layer1_static.js", "layer2_dynamic.js", "layer2_measure.js", "layer3_network.js", "layer4_intel.js");
+importScripts("settings.js", "layer0_system.js", "layer1_signatures.js", "acorn.js", "wasm_inspect.js", "static_analysis.js", "layer1_static.js", "layer2_dynamic.js", "layer2_measure.js", "layer3_network.js", "layer4_intel.js", "ioc.js", "ioc_monitor.js");
 
 const tabStates = new Map(); // tabId -> state
 const diag = { startedAt: Date.now(), requestsSeen: 0, telemetryMessages: 0, lastTelemetryAt: null, lastRequestAt: null };
@@ -100,7 +102,8 @@ function freshState(tabId) {
     layer1: emptyLayer1(),     // static JavaScript scan (see layer1.js)
     layer2: emptyLayer2(),     // dynamic behavior of THIS tab (see layer2.js)
     layer3: emptyLayer3(),     // network analysis (see layer3.js)
-    breakdown: { behavior: 0, network: 0, intel: 0, static: 0, dynamic: 0 }, // where the score comes from
+    ioc: emptyIocState(),      // hits in the local IOC database (see ioc.js, ioc_monitor.js)
+    breakdown: { behavior: 0, network: 0, intel: 0, static: 0, dynamic: 0, ioc: 0 }, // where the score comes from
     measurements: [],          // one entry per "Measure this tab": { t, cpu, main, other }
     history: [],               // one point every ~4 s: { t, score, lag, busy, workers, heapMb, cpu, l3 }
     trusted: false,            // the user marked this site as trusted (not scored, not alerted)
@@ -126,7 +129,7 @@ function resetState(tabId, url) {
 // ---------- Scoring ----------
 function computeScore(state) {
   const t = state.telemetry;
-  const parts = { behavior: 0, network: 0, intel: 0, static: 0, dynamic: 0 };
+  const parts = { behavior: 0, network: 0, intel: 0, static: 0, dynamic: 0, ioc: 0 };
 
   // page behavior seen from inside the page
   if (t.wasmInstantiations > 0) parts.behavior += Math.min(25, 10 + t.wasmInstantiations * 3);
@@ -160,9 +163,11 @@ function computeScore(state) {
   parts.static = (state.layer1 && state.layer1.points) || 0;
   // Layer 2: dynamic behavior of this tab (see scoreLayer2).
   parts.dynamic = (state.layer2 && state.layer2.points) || 0;
+  // Local IOC database: a known mining domain/IP (only hits Layer 3 did not already count).
+  parts.ioc = iocScore(state);
 
   state.breakdown = parts;
-  const total = parts.behavior + parts.network + parts.intel + parts.static + parts.dynamic;
+  const total = parts.behavior + parts.network + parts.intel + parts.static + parts.dynamic + parts.ioc;
   state.score = state.trusted ? 0 : Math.max(0, Math.min(100, Math.round(total)));
   return state.score;
 }
@@ -276,6 +281,7 @@ function onRequestStart(details) {
     if (!rec.types.includes(details.type)) rec.types.push(details.type);
   }
   state.layer3.requests++;
+  if (details.type !== "main_frame" && (!rec || rec.count === 1)) checkIoc(state, details.tabId, { host, via: "request" });
 
   addFindings(state, classifyRequest(details, state.hostname));
   if (u.search && u.search.length > 90) addWalletFindings(state, walletsInUrl(details.url), "a request address");
@@ -294,6 +300,7 @@ function onResponseStarted(details) {
   const rec = state.requestsByHost[host];
   if (!rec || rec.ips.includes(details.ip) || rec.ips.length >= 6) return;
   rec.ips.push(details.ip);
+  checkIoc(state, details.tabId, { ip: details.ip, via: "request" });
   state.suspiciousConnections.forEach((c) => { if (c.host === host && !c.ip) c.ip = details.ip; });
 }
 
@@ -408,7 +415,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (p.websockets || []).forEach((ws) => {
       const i = t.websockets.findIndex((x) => x.url === ws.url);
       if (i >= 0) t.websockets[i] = ws;
-      else if (t.websockets.length < 50) t.websockets.push(ws);
+      else if (t.websockets.length < 50) { t.websockets.push(ws); checkIoc(state, tabId, { host: ws.host, via: "websocket" }); }
     });
     // mergePageWebSockets adds the findings itself and returns the NEW ones, so each is logged once
     for (const f of mergePageWebSockets(state.layer3, p.websockets, state.hostname)) onNewFinding(state, f);
@@ -801,6 +808,7 @@ async function handleLayer1Data(tabId, msg, manual) {
   });
   (msg.urls || []).forEach((url) => {
     sources.push({ label: url, kind: "url", text: url }); // file names count too
+    checkIoc(state, tabId, { host: hostOfUrl(url), via: "script" });
     if (isFetchableUrl(url) && !l1.urlsSeen[url] && Object.keys(l1.urlsSeen).length < LAYER1_LIMITS.maxUrlsTracked) {
       l1.urlsSeen[url] = 1;
       l1.externalQueue.push(url);

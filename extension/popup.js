@@ -58,6 +58,8 @@ function explain(state) {
   const t = state.telemetry || {};
   const sus = state.suspiciousConnections || [];
   if (state.vt && state.vt.malicious > 0) return "VirusTotal flags a site this page contacts as malicious.";
+  const iocSentence = typeof IocUI !== "undefined" ? IocUI.explain(state) : null; // ioc_ui.js
+  if (iocSentence) return iocSentence;
   if (l1.level === "strong") {
     const names = (l1.hits || []).filter((x) => x.weight >= 4).slice(0, 3).map((x) => x.keyword).join(", ");
     return "The static scan found miner signatures in the page scripts: " + names + ".";
@@ -359,6 +361,12 @@ function layerVt(state) {
   return { id: "vt", title: "Layer 4 · Threat intelligence", status, chip, summary, body };
 }
 
+// IOC list (ioc_ui.js): its own layer in the rail. The popup still works if that file is missing.
+const iocApi = { h, kv, section, send: (msg) => chrome.runtime.sendMessage(msg), rerender: () => render(), refresh: () => refreshState() };
+function layerIoc(state) {
+  return typeof IocUI === "undefined" ? null : IocUI.popupLayer(state, latest, iocApi);
+}
+
 // ---------- render ----------
 function render() {
   const key = JSON.stringify([latest, vtRows, notice, busy, [...open]]);
@@ -387,7 +395,7 @@ function render() {
     if (notice.settings) box.append(h("button", { class: "btn", onclick: () => chrome.runtime.openOptionsPage() }, "Open settings"));
   }
 
-  const layers = [layerCpu(), layerStatic(state), layerDynamic(state), layerNetwork(state), layerVt(state)];
+  const layers = [layerCpu(), layerStatic(state), layerDynamic(state), layerNetwork(state), layerIoc(state), layerVt(state)].filter(Boolean);
   if (!autoOpened && state) {
     const firstAlert = layers.find((l) => l.status === "alert");
     if (firstAlert) open.add(firstAlert.id); // open only the first flagged layer
@@ -425,7 +433,8 @@ function render() {
 // A thin bar under the score showing which layers it came from (hover for names).
 const PART_STYLE = [
   ["behavior", "Page behavior", "#3B82C4"], ["network", "Network (L3)", "var(--alert)"], ["intel", "Threat intel (L4)", "#8A63C9"],
-  ["static", "Static scan (L1)", "var(--accent)"], ["dynamic", "Dynamic (L2)", "var(--watch-fill)"]
+  ["static", "Static scan (L1)", "var(--accent)"], ["dynamic", "Dynamic (L2)", "var(--watch-fill)"],
+  ["ioc", "IOC list", "#D9528E"]
 ];
 function renderBreakdown(state, trusted) {
   const box = $("breakdownBar");

@@ -183,6 +183,7 @@ function buildJson(data, exportedAt, extensionVersion) {
           detail: f.detail, source: f.source, count: f.count, firstSeen: isoTime(f.ts)
         })),
         vt_flagged: (s.vt && s.vt.flaggedIndicators) || [],
+        ioc_hits: ((s.ioc && s.ioc.hits) || []).map((x) => ({ indicator: x.indicator, host: x.host, category: x.category, via: x.via, scored: !!x.counted })),
         measurements: (s.measurements || []).map((m) => ({ time: isoTime(m.t), cpu_pct: m.cpu, main_thread_pct: m.main, other_threads_pct: m.other })),
         history: (s.history || []).map((p) => ({ time: isoTime(p.t), score: p.score, loop_lag_p95_ms: p.lag, busy_pct: p.busy, workers_live: p.workers, js_heap_mb: p.heapMb, l3_points: p.l3 }))
       });

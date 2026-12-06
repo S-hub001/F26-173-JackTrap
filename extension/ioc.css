@@ -1,0 +1,48 @@
+/* IOC list: extra styles for the popup layer and the dashboard section.
+   Only theme.css variables are used, so light and dark mode both work. */
+
+/* ---- popup ---- */
+.btn.small { padding: 4px 10px; font-size: 12px; }
+.ioc-hit { animation: ioc-in .25s ease-out; }
+.ioc-actions { margin-top: 6px; }
+.ioc-check { display: flex; gap: 8px; margin-top: 4px; }
+.ioc-input {
+  flex: 1; min-width: 0; font: inherit; padding: 7px 10px; border-radius: var(--r-m);
+  border: 1px solid var(--line); background: var(--paper); color: var(--ink);
+}
+.ioc-input::placeholder { color: var(--muted); }
+.ioc-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+.ioc-result { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px; font-size: 12px; }
+
+/* a known miner host: the node on the layer rail pulses so it is noticed */
+.layer[data-status="alert"] .layer-body .ioc-hit .chip.alert { animation: ioc-pulse 2.2s ease-out infinite; }
+@keyframes ioc-pulse { 0% { box-shadow: 0 0 0 0 var(--alert); } 70%, 100% { box-shadow: 0 0 0 6px transparent; } }
+@keyframes ioc-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+
+/* ---- dashboard ---- */
+.ioc-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+.ioc-kpis .kpi { min-height: 92px; }
+.layer-strip:has(.layer-pill.ioc) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.ioc-lookup { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.ioc-lookup .ioc-input { max-width: 340px; }
+#iocLookupResult { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.ioc-row { cursor: pointer; }
+.ioc-row:hover td, .ioc-row.selected td { background: var(--accent-bg); }
+.ioc-host { word-break: break-all; color: var(--muted); }
+.ioc-allow-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.ioc-allow {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--paper); font-size: 12px; font-family: var(--mono);
+}
+.ioc-allow button {
+  border: 0; background: none; color: var(--muted); cursor: pointer; font: inherit; padding: 0 6px; border-radius: 999px;
+}
+.ioc-allow button:hover { color: var(--alert); background: var(--alert-bg); }
+
+@media (max-width: 980px) {
+  .ioc-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .layer-strip:has(.layer-pill.ioc) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ioc-hit, .layer[data-status="alert"] .layer-body .ioc-hit .chip.alert { animation: none; }
+}
